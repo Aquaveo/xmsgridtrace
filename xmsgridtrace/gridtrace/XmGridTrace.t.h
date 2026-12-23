@@ -47,6 +47,8 @@ public:
   void testDataLocationChangeIsNotShared();
   void testLeavingStepUsesOnlyNearbyCells();
   void testNearbyCellsCutAStepWhereTheWholeGridDoes();
+  void testFieldIsWhatTheWholeGridsExtractorGives();
+  void testTimeStepOfTheWrongSizeIsRefused();
   void testSampleVectorsReportsTheFieldWithoutTracing();
   void testSampleVectorsBlendsBetweenTimeSteps();
   void testSampleVectorsNeedsTwoTimeSteps();
