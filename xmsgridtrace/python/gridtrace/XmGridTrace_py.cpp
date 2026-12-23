@@ -568,7 +568,7 @@ void initXmGridTrace(py::module &m) {
       Returns the field at each of a set of points that has one, without tracing them.
 
       The interpolation a trace step already performs -- one point-location search per
-      point against the cached triangulation, then the two loaded time steps blended at
+      point among the grid's triangles, then the two loaded time steps blended at
       the given time -- for callers that want the field itself rather than a path through
       it.
 

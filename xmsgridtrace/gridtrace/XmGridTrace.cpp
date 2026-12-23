@@ -19,6 +19,8 @@
 #include <limits>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
+#include <utility>
 
 // 4. External library headers
 
@@ -35,6 +37,7 @@
 
 // 6. Non-shared code headers
 #include <xmsgridtrace/gridtrace/detail/XmCellIndex2d.h>
+#include <xmsgridtrace/gridtrace/detail/XmTriangleFinder2d.h>
 
 //----- Forward declarations ---------------------------------------------------
 
@@ -108,10 +111,8 @@ bool iIsStill(double a_vx, double a_vy, double a_stillSpeed)
 //------------------------------------------------------------------------------
 /// \brief Which cells a field can be extracted from.
 ///
-/// Meant to derive activity the way XmUGrid2dDataExtractor does, so the peak is taken over the
-/// vectors interpolation can actually reach. That is a claim about a dependency this library
-/// has only as a binary, so what follows is what this function does, not what the extractor
-/// promises.
+/// The rules are XmUGrid2dDataExtractor's, which the field was once looked up with. A field is
+/// interpolated only within active cells, and the peak speed is taken over the same ones.
 ///
 /// Empty activity is all cells active; LOC_CELLS activity is used as given; LOC_POINTS activity
 /// switches off every cell touching an inactive point; and any other location -- LOC_UNKNOWN is
@@ -173,8 +174,8 @@ double iPeakSpeed(const XmUGrid& a_ugrid,
   const int cellCount = a_ugrid.GetCellCount();
 
   double peakSquared = 0.0;
-  // Two values that are not speeds are skipped rather than counted. XM_NODATA is what the
-  // extractor writes where it cannot interpolate, so a caller handing it back is passing a
+  // Two values that are not speeds are skipped rather than counted. XM_NODATA is what stands
+  // for a field that cannot be interpolated, so a caller handing it back is passing a
   // marker rather than a velocity. A non-finite square comes from an infinity or a NaN in the
   // input, and has no ordering to take a maximum over.
   auto consider = [&](const Pt3d& a_vector) {
@@ -184,9 +185,9 @@ double iPeakSpeed(const XmUGrid& a_ugrid,
     if (std::isfinite(speedSquared) && speedSquared > peakSquared)
       peakSquared = speedSquared;
   };
-  // Point data only for LOC_POINTS, because that is the one location AddGridScalarsAtTime
-  // hands the extractor as point data -- every other location, LOC_UNKNOWN included, is read
-  // as one vector per cell.
+  // Point data only for LOC_POINTS, because that is the one location the field is looked up in
+  // as point data -- every other location, LOC_UNKNOWN included, is read as one vector per
+  // cell.
   if (a_scalarLoc == DataLocationEnum::LOC_POINTS)
   {
     VecInt cellPoints;
@@ -223,58 +224,125 @@ bool iIsTerminal(XmGridTraceExitEnum a_reason)
   return a_reason != GTEXIT_NOT_STARTED && a_reason != GTEXIT_WAITING_FOR_TIME_STEP;
 } // iIsTerminal
 
-//------------------------------------------------------------------------------
-/// \brief Applies one set of interpolation weights to a time step's x and y scalars.
-///
-/// Reproduces XmUGrid2dDataExtractor::ExtractData exactly -- accumulating in double, then
-/// narrowing to float -- so that replacing four ExtractData calls with one search plus this
-/// gives bit-identical answers rather than merely close ones.
-/// \param[in] a_x The extractor holding the x component
-/// \param[in] a_y The extractor holding the y component, sharing a_x's triangulation
-/// \param[in] a_idxs Triangulation point indices from the search
-/// \param[in] a_weights Interpolation weights parallel to a_idxs
-/// \param[out] a_outX The interpolated x component
-/// \param[out] a_outY The interpolated y component
-//------------------------------------------------------------------------------
-void iApplyWeights(const XmUGrid2dDataExtractor& a_x,
-                   const XmUGrid2dDataExtractor& a_y,
-                   const VecInt& a_idxs,
-                   const VecDbl& a_weights,
-                   float& a_outX,
-                   float& a_outY)
+////////////////////////////////////////////////////////////////////////////////
+/// One loaded time step's velocities, and which cells they can be looked up in.
+struct StepField
 {
-  const VecFlt& xScalars = a_x.GetScalars();
-  const VecFlt& yScalars = a_y.GetScalars();
-  double interpX = 0.0, interpY = 0.0;
-  for (size_t i = 0; i < a_idxs.size(); ++i)
-  {
-    const int ptIdx = a_idxs[i];
-    const double weight = a_weights[i];
-    interpX += xScalars[ptIdx] * weight;
-    interpY += yScalars[ptIdx] * weight;
-  }
-  a_outX = static_cast<float>(interpX);
-  a_outY = static_cast<float>(interpY);
-} // iApplyWeights
+  VecFlt m_x; ///< x components, one per point or one per cell; floats, as they always were
+  VecFlt m_y; ///< y components, parallel to m_x
+  /// Whether they are per point or per cell. Any location but LOC_POINTS is per cell.
+  DataLocationEnum m_scalarLoc = DataLocationEnum::LOC_UNKNOWN;
+  std::vector<char> m_cellActive; ///< One flag per cell; see iCellActivity
+};
 
 //------------------------------------------------------------------------------
-/// \brief Interpolates elevation over a triangulation with one search's weights.
-///
-/// The triangulation's points carry z: a grid point its own, and a centroid the mean of its
-/// cell's points (XmUGridTriangulatorBase::GenerateCentroidTriangles). So the weights a
-/// point-location search returns for the field serve for the surface too.
-/// \param[in] a_points The triangulation's points
-/// \param[in] a_idxs Triangulation point indices from the search
-/// \param[in] a_weights Interpolation weights parallel to a_idxs
-/// \return The interpolated z
+/// \brief Refuses a time step whose arrays are not the grid's size.
+/// \param[in] a_ugrid The grid
+/// \param[in] a_scalarCount How many vectors there are
+/// \param[in] a_scalarLoc Whether they are per point or per cell
+/// \param[in] a_activity The activity; empty means all active
+/// \param[in] a_activityLoc Whether a_activity is per point or per cell; not checked if neither
+/// \throws std::invalid_argument if either is the wrong size. The messages are the ones
+///         XmUGrid2dDataExtractor gave when it held the vectors.
 //------------------------------------------------------------------------------
-double iInterpolateZ(const VecPt3d& a_points, const VecInt& a_idxs, const VecDbl& a_weights)
+void iCheckSizes(const XmUGrid& a_ugrid,
+                 size_t a_scalarCount,
+                 DataLocationEnum a_scalarLoc,
+                 const DynBitset& a_activity,
+                 DataLocationEnum a_activityLoc)
 {
-  double z = 0.0;
-  for (size_t i = 0; i < a_idxs.size(); ++i)
-    z += a_points[a_idxs[i]].z * a_weights[i];
-  return z;
-} // iInterpolateZ
+  const size_t pointCount = a_ugrid.GetPointCount();
+  const size_t cellCount = a_ugrid.GetCellCount();
+  if (a_scalarLoc == DataLocationEnum::LOC_POINTS)
+  {
+    if (a_scalarCount != pointCount)
+      throw std::invalid_argument("Invalid point scalar size in 2D data extractor.");
+  }
+  else if (a_scalarCount != cellCount)
+    throw std::invalid_argument("Invalid cell scalar size in 2D data extractor.");
+  if (a_activity.empty())
+    return;
+  if (a_activityLoc == DataLocationEnum::LOC_POINTS && a_activity.size() != pointCount)
+    throw std::invalid_argument("Invalid point activity size in 2D data extractor.");
+  if (a_activityLoc == DataLocationEnum::LOC_CELLS && a_activity.size() != cellCount)
+    throw std::invalid_argument("Invalid cell activity size in 2D data extractor.");
+} // iCheckSizes
+
+//------------------------------------------------------------------------------
+/// \brief A time step's vector at one corner of a triangle.
+///
+/// Data on points has one there. Data on cells is the cell's own at its centroid, and at a
+/// point the average of the active cells around it, which is worked out here, for the corners
+/// a trace comes to, the way XmUGrid2dDataExtractor works it out for every point of a grid.
+/// \param[in] a_ugrid The grid
+/// \param[in] a_field The time step
+/// \param[in] a_ptIdx The corner, as XmTrianglePlace gives it
+/// \param[in,out] a_adjacentCells Scratch, passed in to reuse its memory
+/// \param[out] a_x The x component
+/// \param[out] a_y The y component
+//------------------------------------------------------------------------------
+void iVectorAtCorner(const XmUGrid& a_ugrid,
+                     const StepField& a_field,
+                     int a_ptIdx,
+                     VecInt& a_adjacentCells,
+                     float& a_x,
+                     float& a_y)
+{
+  const int pointCount = a_ugrid.GetPointCount();
+  if (a_field.m_scalarLoc == DataLocationEnum::LOC_POINTS || a_ptIdx >= pointCount)
+  {
+    const int idx = a_ptIdx >= pointCount ? a_ptIdx - pointCount : a_ptIdx;
+    a_x = a_field.m_x[idx];
+    a_y = a_field.m_y[idx];
+    return;
+  }
+
+  double sumX = 0.0, sumY = 0.0;
+  int activeCount = 0;
+  a_ugrid.GetPointAdjacentCells(a_ptIdx, a_adjacentCells);
+  for (const int cellIdx : a_adjacentCells)
+  {
+    if (!a_field.m_cellActive[cellIdx])
+      continue;
+    sumX += a_field.m_x[cellIdx];
+    sumY += a_field.m_y[cellIdx];
+    ++activeCount;
+  }
+  a_x = static_cast<float>(activeCount > 0 ? sumX / activeCount : XM_NODATA);
+  a_y = static_cast<float>(activeCount > 0 ? sumY / activeCount : XM_NODATA);
+} // iVectorAtCorner
+
+//------------------------------------------------------------------------------
+/// \brief A time step's vector at a place in a triangle.
+///
+/// Reproduces XmUGrid2dDataExtractor::ExtractData exactly -- float values summed in double,
+/// then narrowed to float -- so that paths are the ones it gave, bit for bit, and not merely
+/// close.
+/// \param[in] a_ugrid The grid
+/// \param[in] a_field The time step
+/// \param[in] a_place The place
+/// \param[in,out] a_adjacentCells Scratch, passed in to reuse its memory
+/// \param[out] a_x The x component
+/// \param[out] a_y The y component
+//------------------------------------------------------------------------------
+void iVectorAtPlace(const XmUGrid& a_ugrid,
+                    const StepField& a_field,
+                    const XmTrianglePlace& a_place,
+                    VecInt& a_adjacentCells,
+                    float& a_x,
+                    float& a_y)
+{
+  double interpX = 0.0, interpY = 0.0;
+  for (size_t i = 0; i < a_place.m_ptIdxs.size(); ++i)
+  {
+    float x, y;
+    iVectorAtCorner(a_ugrid, a_field, a_place.m_ptIdxs[i], a_adjacentCells, x, y);
+    interpX += x * a_place.m_weights[i];
+    interpY += y * a_place.m_weights[i];
+  }
+  a_x = static_cast<float>(interpX);
+  a_y = static_cast<float>(interpY);
+} // iVectorAtPlace
 
 //------------------------------------------------------------------------------
 /// \brief Copies some of a grid's 2D cells into a grid of their own.
@@ -464,6 +532,8 @@ private:
   bool StillAtBothSteps(const Pt3d& a_atTime1, const Pt3d& a_atTime2, double a_stillSpeed) const;
   bool SeedIsActive(const TraceState& a_state) const;
   double SearchSurfaceZ(const Pt3d& a_pt, double a_missZ) const;
+  const std::shared_ptr<const XmCellIndex2d>& CellIndex() const;
+  bool FindPlace(const Pt3d& a_pt, const StepField& a_field, XmTrianglePlace& a_place) const;
 
   bool GetVectorAtLocationAndTime(const xms::Pt3d& a_pt,
                                   double a_currentTime,
@@ -482,43 +552,32 @@ private:
   double m_maxChangeDirectionInRadians=XM_PI/4; ///< maxmium change in direction per trace step
   double m_initialDeltaTime=-1;         ///< first step of a trace; <= 0 derives it from the field
 
-  /// data extractor for the x component for the first time step
-  BSHP<XmUGrid2dDataExtractor> m_extractor1x;
-  /// data extractor for the y component for the first time step
-  BSHP<XmUGrid2dDataExtractor> m_extractor1y;
+  /// The first time step's velocities. Null until two time steps have been added.
+  std::unique_ptr<const StepField> m_field1;
   double m_time1=-1;  ///< time of the first time step
   double m_peakSpeed1=0; ///< fastest speed in the first time step's field; see iPeakSpeed
-  /// Which cells the first time step's field can be extracted from; see iCellActivity. Kept
-  /// for SeedIsActive, which judges an indexed seed by the grid's activity.
-  std::vector<char> m_cellActive1;
-  /// data extractor for the x component for the second time step
-  BSHP<XmUGrid2dDataExtractor> m_extractor2x;
-  /// data extractor for the y component for the second time step
-  BSHP<XmUGrid2dDataExtractor> m_extractor2y;
+  /// The second time step's velocities. Null until a time step has been added.
+  std::unique_ptr<const StepField> m_field2;
   double m_time2=-1;        ///< time of the second time step
   double m_peakSpeed2=0;    ///< fastest speed in the second time step's field; see iPeakSpeed
-  std::vector<char> m_cellActive2; ///< as m_cellActive1, for the second time step
   xms::DynBitset m_activity2; ///< activity of the second time step, to compare with the next
-  /// Data location of the second time step's scalars, to compare with the next. The
-  /// triangulation is built for a location, so a change here forbids sharing.
-  DataLocationEnum m_scalarLoc2 = DataLocationEnum::LOC_UNKNOWN;
   /// Data location of the second time step's activity, to compare with the next. Decides how
-  /// the activity bitset maps onto cell activity, so a change here forbids sharing too.
+  /// the activity bitset maps onto cell activity.
   DataLocationEnum m_activityLoc2 = DataLocationEnum::LOC_UNKNOWN;
-  /// Whether both time steps share one triangulation, which they can when the two steps agree
-  /// on activity and on both data locations. When they do, one search serves all four
-  /// extractors instead of one per step.
+  /// Whether a point is in the same place in both time steps, which it is when the two agree on
+  /// activity and on both data locations. When they do, one search serves both steps.
   bool m_sharedAcrossTime = false;
-  /// Scratch for the point-location search. Members rather than locals because
-  /// GetVectorAtLocationAndTime runs a few dozen times per traced seed and these would
-  /// otherwise reallocate on every call. They make the tracer unsafe to share across
-  /// threads, which it already was -- GmTriSearch caches barycentric state per query.
-  mutable VecInt m_searchIdxs;
-  mutable VecDbl m_searchWeights;
-  /// Finds the cells near a step that leaves the field, to cut it back where it does. Null
-  /// until a trace first takes such a step, so a tracer whose traces all stay inside the grid
-  /// never pays for it.
-  std::unique_ptr<const XmCellIndex2d> m_cellIndex;
+  /// Finds the cells near a point, to look the field up there, and near a step that leaves the
+  /// field, to cut it back where it does. Null until a trace first needs it. It and the finders
+  /// below are made and added to by lookups, which are const. That makes the tracer unsafe to
+  /// share across threads, which it already was.
+  mutable std::shared_ptr<const XmCellIndex2d> m_cellIndex;
+  /// Finds the triangle a point is in for data on points. Null until a trace first needs it.
+  /// Neither finder is tied to a time step, so a triangle made for one serves every later one.
+  mutable std::unique_ptr<XmTriangleFinder2d> m_pointDataFinder;
+  /// Finds the triangle a point is in for data on cells, likewise
+  mutable std::unique_ptr<XmTriangleFinder2d> m_cellDataFinder;
+  mutable VecInt m_adjacentCells; ///< The cells around a point; kept to reuse its memory
   /// Traces started by StartTraces or StartTracesAtIndices and advanced by ContinueTraces.
   /// Empty unless a batch is in flight; one batch per tracer, because the time step window it
   /// runs against is itself instance state.
@@ -706,6 +765,8 @@ const std::string& XmGridTraceImpl::GetExitMessage() const
 /// \param[in] a_activity Whether each cell or point is active
 /// \param[in] a_activityLoc Whether the activities are assigned to cells or points
 /// \param[in] a_time The time of the scalars
+/// \throws std::invalid_argument if the vectors or activities are not one per point or cell of
+///         the grid, whichever they are said to be on. The loaded time steps are left as they were.
 //------------------------------------------------------------------------------
 void XmGridTraceImpl::AddGridScalarsAtTime(const VecPt3d& a_scalars,
                                            DataLocationEnum a_scalarLoc,
@@ -713,67 +774,43 @@ void XmGridTraceImpl::AddGridScalarsAtTime(const VecPt3d& a_scalars,
                                            DataLocationEnum a_activityLoc,
                                            double a_time)
 {
-  const bool hadPrevious = m_extractor2x && m_extractor2y;
-  if (hadPrevious)
-  {
-    m_extractor1x = m_extractor2x;
-    m_extractor1y = m_extractor2y;
-    m_time1 = m_time2;
-    m_peakSpeed1 = m_peakSpeed2;
-    m_cellActive1.swap(m_cellActive2);
-  }
+  iCheckSizes(*m_ugrid, a_scalars.size(), a_scalarLoc, a_activity, a_activityLoc);
 
-  m_time2 = a_time;
-  std::vector<float> xx, yy;
-  xx.reserve(a_scalars.size());
-  yy.reserve(a_scalars.size());
+  // Whatever could run out of memory comes before any loaded step is let go of.
+  auto field = std::make_unique<StepField>();
+  field->m_x.reserve(a_scalars.size());
+  field->m_y.reserve(a_scalars.size());
   for (auto& pt : a_scalars)
   {
-    xx.push_back((float)pt.x);
-    yy.push_back((float)pt.y);
+    field->m_x.push_back((float)pt.x);
+    field->m_y.push_back((float)pt.y);
+  }
+  field->m_scalarLoc = a_scalarLoc;
+  field->m_cellActive = iCellActivity(*m_ugrid, a_activity, a_activityLoc);
+  const double peakSpeed = iPeakSpeed(*m_ugrid, a_scalars, a_scalarLoc, field->m_cellActive);
+  DynBitset activity = a_activity;
+
+  if (m_field2)
+  {
+    m_field1 = std::move(m_field2);
+    m_time1 = m_time2;
+    m_peakSpeed1 = m_peakSpeed2;
   }
 
-  // Share the triangulation with the previous time step when the two agree on everything it
-  // is built from: the grid (fixed at construction), the data location, and the activity
-  // mask. When they do, one point-location query serves all four extractors instead of one
-  // per time step, and no rebuild happens.
-  //
-  // All three terms are load-bearing, and the location ones are the easy ones to miss. The
-  // triangulation's shape comes from a_scalarLoc -- LOC_CELLS adds a centroid point per cell
-  // and LOC_POINTS adds none -- while a_activityLoc decides how the same bitset maps onto
-  // cell activity. Sharing does not copy the triangulation, it shares the object, and the
-  // second step's SetGrid*Scalars rebuilds that shared object in place; so sharing across a
-  // location change would rebuild the triangulation the *first* step is still pointing at,
-  // leaving its shorter scalar array indexed by the new triangulation's centroid indices.
-  // That is an out-of-bounds read in iApplyWeights, not a wrong answer.
-  m_sharedAcrossTime = hadPrevious && a_activity == m_activity2 &&
-                       a_scalarLoc == m_scalarLoc2 && a_activityLoc == m_activityLoc2;
-  m_extractor2x = m_sharedAcrossTime ? XmUGrid2dDataExtractor::New(m_extractor1x)
-                                     : XmUGrid2dDataExtractor::New(m_ugrid);
-  if (a_scalarLoc == DataLocationEnum::LOC_POINTS)
-    m_extractor2x->SetGridPointScalars(xx, a_activity, a_activityLoc);
-  else
-    m_extractor2x->SetGridCellScalars(xx, a_activity, a_activityLoc);
-
-  // y is built from x, and only after x's scalars are set. The sharing constructor copies
-  // the triangulation *and* the flag saying what it was built for; copying x before it has
-  // built one would leave y thinking it must build, and y would then rebuild the very
-  // triangulation it is sharing. Only the scalar arrays differ between the two.
-  m_extractor2y = XmUGrid2dDataExtractor::New(m_extractor2x);
-  if (a_scalarLoc == DataLocationEnum::LOC_POINTS)
-    m_extractor2y->SetGridPointScalars(yy, a_activity, a_activityLoc);
-  else
-    m_extractor2y->SetGridCellScalars(yy, a_activity, a_activityLoc);
-
-  m_activity2 = a_activity;
-  m_scalarLoc2 = a_scalarLoc;
+  // One search serves both time steps when they agree on everything a point's place depends on
+  // besides the grid: the data location, which decides how cells are cut into triangles --
+  // LOC_CELLS around their centroids and LOC_POINTS between their own points -- and the
+  // activity, which decides the cells to look in. All of the terms are load-bearing:
+  // a_activityLoc decides how the same bitset maps onto cells, and a place in one kind of
+  // triangle means nothing in the other.
+  m_sharedAcrossTime = m_field1 && a_activity == m_activity2 &&
+                       a_scalarLoc == m_field1->m_scalarLoc && a_activityLoc == m_activityLoc2;
+  m_time2 = a_time;
+  m_activity2 = std::move(activity);
   m_activityLoc2 = a_activityLoc;
-  // After the extractors, so the peak is taken over the same arrays they were handed. What
-  // they do with an array of the wrong size is not visible from here, which is why iPeakSpeed
-  // and iCellActivity bounds-test rather than assume.
-  m_cellActive2 = iCellActivity(*m_ugrid, a_activity, a_activityLoc);
-  m_peakSpeed2 = iPeakSpeed(*m_ugrid, a_scalars, a_scalarLoc, m_cellActive2);
-}
+  m_peakSpeed2 = peakSpeed;
+  m_field2 = std::move(field);
+} // XmGridTraceImpl::AddGridScalarsAtTime
 //------------------------------------------------------------------------------
 /// \brief The speed at or below which the field counts as still in the loaded window.
 ///
@@ -842,7 +879,7 @@ bool XmGridTraceImpl::StillAtBothSteps(const Pt3d& a_atTime1,
 /// \brief Whether an indexed seed is active at both loaded time steps.
 ///
 /// A point seed is active if any cell around it is, a cell seed only if it is itself, by the
-/// cell activity the field's extractor derives (see iCellActivity). The lookup at the seed
+/// cell activity the field is looked up by (see iCellActivity). The lookup at the seed
 /// mostly agrees on its own -- the search skips inactive triangles, so a point on an edge
 /// shared with an inactive cell finds the active side -- but it judges the position, and a
 /// cell's point mean can fall in a neighbour when the cell is not convex. Deciding by index
@@ -859,7 +896,7 @@ bool XmGridTraceImpl::SeedIsActive(const TraceState& a_state) const
     m_ugrid->GetPointAdjacentCells(a_state.m_seedIdx, adjacentCells);
   else
     adjacentCells.assign(1, a_state.m_seedIdx);
-  for (const std::vector<char>* cellActive : {&m_cellActive1, &m_cellActive2})
+  for (const std::vector<char>* cellActive : {&m_field1->m_cellActive, &m_field2->m_cellActive})
   {
     const bool anyActive =
       std::any_of(adjacentCells.begin(), adjacentCells.end(), [&](int a_cellIdx) {
@@ -871,24 +908,48 @@ bool XmGridTraceImpl::SeedIsActive(const TraceState& a_state) const
   return true;
 } // XmGridTraceImpl::SeedIsActive
 //------------------------------------------------------------------------------
-/// \brief Searches the field's own triangulation for the grid's z at a point.
+/// \brief Searches the field's own triangles for the grid's z at a point.
 ///
 /// For a point the field was not looked up at. One it was looked up at takes its z from that
-/// lookup instead (see GetVectorAtLocationAndTime); this searches the same triangulation, the
-/// first time step's, so it gives the z a lookup there would have.
+/// lookup instead (see GetVectorAtLocationAndTime); this searches the same triangles, the first
+/// time step's, so it gives the z a lookup there would have.
 /// \param[in] a_pt The point
 /// \param[in] a_missZ The z to report if the search does not find a_pt
 /// \return The z at a_pt, or a_missZ
 //------------------------------------------------------------------------------
 double XmGridTraceImpl::SearchSurfaceZ(const Pt3d& a_pt, double a_missZ) const
 {
-  XmUGridTriangles2d& triangles = *m_extractor1x->GetUGridTriangles();
-  const int cellIdx = triangles.GetIntersectedCell(a_pt, m_searchIdxs, m_searchWeights);
-  XMGT_COUNT_SEARCH(1);
-  if (cellIdx < 0)
-    return a_missZ;
-  return iInterpolateZ(triangles.GetPoints(), m_searchIdxs, m_searchWeights);
+  XmTrianglePlace place;
+  return FindPlace(a_pt, *m_field1, place) ? place.m_z : a_missZ;
 } // XmGridTraceImpl::SearchSurfaceZ
+//------------------------------------------------------------------------------
+/// \brief The index of the grid's cells, made the first time it is asked for.
+/// \return The index
+//------------------------------------------------------------------------------
+const std::shared_ptr<const XmCellIndex2d>& XmGridTraceImpl::CellIndex() const
+{
+  if (!m_cellIndex)
+    m_cellIndex = std::make_shared<const XmCellIndex2d>(m_ugrid);
+  return m_cellIndex;
+} // XmGridTraceImpl::CellIndex
+//------------------------------------------------------------------------------
+/// \brief Finds the triangle a point is in, among the ones a time step is interpolated over.
+/// \param[in] a_pt The point
+/// \param[in] a_field The time step
+/// \param[out] a_place Where the point is, if the time step has a value there
+/// \return false if it has none: the point is outside the grid or in an inactive cell
+//------------------------------------------------------------------------------
+bool XmGridTraceImpl::FindPlace(const Pt3d& a_pt,
+                                const StepField& a_field,
+                                XmTrianglePlace& a_place) const
+{
+  XMGT_COUNT_SEARCH(1);
+  std::unique_ptr<XmTriangleFinder2d>& finder =
+    a_field.m_scalarLoc == DataLocationEnum::LOC_POINTS ? m_pointDataFinder : m_cellDataFinder;
+  if (!finder)
+    finder = std::make_unique<XmTriangleFinder2d>(m_ugrid, CellIndex(), a_field.m_scalarLoc);
+  return finder->Find(a_pt, a_field.m_cellActive, a_place);
+} // XmGridTraceImpl::FindPlace
 
 //------------------------------------------------------------------------------
 /// \brief Advances one trace as far as the currently loaded pair of time steps allows.
@@ -1072,9 +1133,7 @@ void XmGridTraceImpl::StepTrace(TraceState& a_state)
       // The extractor triangulates and indexes the whole of the grid it is given, so it gets
       // one of only the cells that matter to this step. Inactive cells are among them, which is
       // what tells stepping into one from leaving the grid.
-      if (!m_cellIndex)
-        m_cellIndex = std::make_unique<const XmCellIndex2d>(m_ugrid);
-      const std::shared_ptr<XmUGrid> nearby = iGridAlongStep(*m_ugrid, *m_cellIndex, pt0, pt1);
+      const std::shared_ptr<XmUGrid> nearby = iGridAlongStep(*m_ugrid, *CellIndex(), pt0, pt1);
       XMGT_COUNT_LEAVING_STEP(nearby->GetCellCount());
       // DataLocationEnum is irrelevant here: only the extract locations are consumed below,
       // never the extracted values, so the dummy zero scalars the constructor installs do
@@ -1315,6 +1374,8 @@ size_t XmGridTraceImpl::FindWhereStepLeaves(const VecPt3d& a_points,
                                             bool& a_leavesGrid) const
 {
   Pt3d vec;
+  VecInt idxs;
+  VecDbl weights;
   for (size_t i = 0; i + 1 < a_points.size(); ++i)
   {
     const Pt3d& a = a_points[i];
@@ -1322,7 +1383,7 @@ size_t XmGridTraceImpl::FindWhereStepLeaves(const VecPt3d& a_points,
     if (EQ_TOL(a.x, b.x, XM_ZERO_TOL) && EQ_TOL(a.y, b.y, XM_ZERO_TOL))
       continue; // the same crossing twice, as at a vertex; no piece between them
     const Pt3d middle((a.x + b.x) / 2, (a.y + b.y) / 2, 0);
-    a_leavesGrid = a_triangles.GetIntersectedCell(middle, m_searchIdxs, m_searchWeights) < 0;
+    a_leavesGrid = a_triangles.GetIntersectedCell(middle, idxs, weights) < 0;
     XMGT_COUNT_SEARCH(1);
     if (a_leavesGrid)
       return i;
@@ -1335,7 +1396,7 @@ size_t XmGridTraceImpl::FindWhereStepLeaves(const VecPt3d& a_points,
   // Every piece has a field although the step's end does not, which leaves only its end to
   // go by: it ends on an edge the pieces' middles cannot see past.
   XM_LOG(xmlog::error, "Gridtracer failed to find where a step leaves the grid's field.");
-  a_leavesGrid = a_triangles.GetIntersectedCell(a_points.back(), m_searchIdxs, m_searchWeights) < 0;
+  a_leavesGrid = a_triangles.GetIntersectedCell(a_points.back(), idxs, weights) < 0;
   XMGT_COUNT_SEARCH(1);
   return a_points.size() > 1 ? a_points.size() - 2 : 0;
 } // XmGridTraceImpl::FindWhereStepLeaves
@@ -1515,7 +1576,7 @@ void XmGridTraceImpl::GetSeedMagnitudes(VecDbl& a_outMagnitudes) const
 /// what a_data would be at m_time1. Written only when a_data is not no-data.
 /// \param[out] a_atTime2 If given, the second time step's vector at a_pt, likewise
 /// \param[out] a_lookupZ If given, the grid's z at a_pt, likewise: interpolated in the first
-/// time step's triangulation with the weights its vector was. It is the z of every traced
+/// time step's triangle with the weights its vector was. It is the z of every traced
 /// position the field is looked up at. Cell-located data is triangulated as the centroid fan
 /// a display draws; point-located data is ear cut through the grid's own points, so the z
 /// comes from the points the vector does, and costs no search of its own. It may point at
@@ -1529,47 +1590,30 @@ bool XmGridTraceImpl::GetVectorAtLocationAndTime(const xms::Pt3d& a_pt,
                                                  xms::Pt3d* a_atTime2,
                                                  double* a_lookupZ) const
 {
-  if (!m_extractor1x || !m_extractor1y || !m_extractor2x || !m_extractor2y)
+  if (!m_field1 || !m_field2)
   {
-    // Two time steps are required. This used to dereference a null first extractor when only
-    // one had been supplied.
+    // Two time steps are required, and only one or none has been supplied.
     XM_LOG(xmlog::error, "Gridtracer: two time steps must be added before tracing.");
     return false;
   }
 
-  // One point-location query per distinct triangulation, rather than one per scalar array.
-  // The weights returned index the triangulation's points, and every extractor sharing that
-  // triangulation indexes its own scalars the same way, so a single query serves the x and y
-  // of a time step -- and both time steps too when they share a triangulation.
-  float x1 = m_extractor1x->GetNoDataValue();
-  float y1 = m_extractor1y->GetNoDataValue();
-  double z1 = 0.0;
-  const int cell1 =
-    m_extractor1x->GetUGridTriangles()->GetIntersectedCell(a_pt, m_searchIdxs, m_searchWeights);
-  XMGT_COUNT_SEARCH(1);
-  if (cell1 >= 0)
-  {
-    iApplyWeights(*m_extractor1x, *m_extractor1y, m_searchIdxs, m_searchWeights, x1, y1);
-    // Taken now: a second search below would overwrite the weights
-    if (a_lookupZ)
-      z1 = iInterpolateZ(m_extractor1x->GetUGridTriangles()->GetPoints(), m_searchIdxs,
-                         m_searchWeights);
-  }
-
-  float x2 = m_extractor2x->GetNoDataValue();
-  float y2 = m_extractor2y->GetNoDataValue();
+  // One search per time step, or one for both when a point is in the same place in both: the
+  // weights serve for the x, the y and the grid's z alike.
+  float x1 = XM_NODATA, y1 = XM_NODATA, x2 = XM_NODATA, y2 = XM_NODATA;
+  XmTrianglePlace place1;
+  const bool found1 = FindPlace(a_pt, *m_field1, place1);
+  if (found1)
+    iVectorAtPlace(*m_ugrid, *m_field1, place1, m_adjacentCells, x1, y1);
   if (m_sharedAcrossTime)
   {
-    if (cell1 >= 0)
-      iApplyWeights(*m_extractor2x, *m_extractor2y, m_searchIdxs, m_searchWeights, x2, y2);
+    if (found1)
+      iVectorAtPlace(*m_ugrid, *m_field2, place1, m_adjacentCells, x2, y2);
   }
   else
   {
-    const int cell2 =
-      m_extractor2x->GetUGridTriangles()->GetIntersectedCell(a_pt, m_searchIdxs, m_searchWeights);
-    XMGT_COUNT_SEARCH(1);
-    if (cell2 >= 0)
-      iApplyWeights(*m_extractor2x, *m_extractor2y, m_searchIdxs, m_searchWeights, x2, y2);
+    XmTrianglePlace place2;
+    if (FindPlace(a_pt, *m_field2, place2))
+      iVectorAtPlace(*m_ugrid, *m_field2, place2, m_adjacentCells, x2, y2);
   }
 
   if (a_currentTime < m_time1 - XM_ZERO_TOL)
@@ -1608,7 +1652,7 @@ bool XmGridTraceImpl::GetVectorAtLocationAndTime(const xms::Pt3d& a_pt,
   if (a_atTime2)
     *a_atTime2 = Pt3d(x2, y2, 0.0);
   if (a_lookupZ)
-    *a_lookupZ = z1;
+    *a_lookupZ = place1.m_z;
   return true;
 } // XmGridTraceImpl::GetVectorAtLocationAndTime
 //------------------------------------------------------------------------------
@@ -1747,7 +1791,6 @@ const char* XmGridTraceExitReasonToString(XmGridTraceExitEnum a_reason)
 #include <tuple>
 
 #include <xmscore/testing/TestTools.h>
-#include <xmsextractor/ugrid/XmUGridTriangles2d.h>
 #include <xmsgrid/ugrid/XmUGrid.h>
 
 using namespace xms;
@@ -1770,6 +1813,37 @@ std::shared_ptr<XmUGrid> iCreateTwoTriangleUGrid()
   VecInt cells = {XMU_TRIANGLE, 3, 0, 1, 2, XMU_TRIANGLE, 3, 2, 3, 0};
   return XmUGrid::New(points, cells);
 } // iCreateTwoTriangleUGrid
+//------------------------------------------------------------------------------
+/// \brief A distorted grid of quads and triangles with holes in it, far from the origin as a
+///        projected one is.
+/// \param[in] a_side How many cells it has a side, about, each about 1 by 1
+/// \param[in,out] a_random Decides the distortion and which cells are what
+/// \return The grid
+//------------------------------------------------------------------------------
+std::shared_ptr<XmUGrid> iDistortedGrid(int a_side, std::mt19937& a_random)
+{
+  std::uniform_real_distribution<double> unit(0, 1);
+  VecPt3d points;
+  VecInt cells;
+  for (int row = 0; row <= a_side; ++row)
+  {
+    for (int column = 0; column <= a_side; ++column)
+    {
+      const double dx = .5 * (unit(a_random) - .5), dy = .5 * (unit(a_random) - .5);
+      points.push_back({500000 + column + dx, 4000000 + row + dy, unit(a_random)});
+      const double kind = unit(a_random);
+      if (row == 0 || column == 0 || kind < .08)
+        continue; // no cell, or a hole
+      const int ne = row * (a_side + 1) + column;
+      const int nw = ne - 1, se = ne - a_side - 1, sw = se - 1;
+      if (kind < .6)
+        cells.insert(cells.end(), {XMU_QUAD, 4, sw, se, ne, nw});
+      else
+        cells.insert(cells.end(), {XMU_TRIANGLE, 3, sw, se, ne, XMU_TRIANGLE, 3, sw, ne, nw});
+    }
+  }
+  return XmUGrid::New(points, cells);
+} // iDistortedGrid
 //------------------------------------------------------------------------------
 /// \brief Returns a tracer for a default cell
 /// \param[out] a_tracer The tracer for a default cell
@@ -3347,13 +3421,12 @@ void XmGridTraceUnitTests::testSeedReleasedAfterWindowWaitsThenTraces()
   TS_ASSERT_DELTA(10.0, traces[0].front().y, 1e-9);
 } // XmGridTraceUnitTests::testSeedReleasedAfterWindowWaitsThenTraces
 //------------------------------------------------------------------------------
-/// \brief Two time steps at different data locations must not share a triangulation.
+/// \brief Two time steps at different data locations must not share a lookup.
 ///
-/// Sharing does not copy the triangulation, it shares the object, and the second step's
-/// SetGrid*Scalars rebuilds that shared object in place. The shape of the rebuild depends on
-/// the data location -- LOC_CELLS adds a centroid point per cell, LOC_POINTS adds none -- so
-/// sharing across a location change rebuilt the triangulation the first step was still
-/// pointing at, leaving its four-entry scalar array indexed by a centroid index of 4.
+/// The triangles a position is looked up in depend on the data location -- LOC_CELLS cuts a
+/// cell around its centroid, LOC_POINTS between its own points -- so a corner found for one
+/// step need not be one the other has a vector at: here, the centroid's index of 4 is past the
+/// end of the point data's four.
 ///
 /// Both steps here carry the *same* uniform eastward field, written once as point scalars and
 /// once as cell scalars, so the interpolated field is identical at every time and the path
@@ -3458,37 +3531,21 @@ void XmGridTraceUnitTests::testLeavingStepUsesOnlyNearbyCells()
 //------------------------------------------------------------------------------
 void XmGridTraceUnitTests::testNearbyCellsCutAStepWhereTheWholeGridDoes()
 {
-  const int side = 30;
   std::mt19937 random(7);
   std::uniform_real_distribution<double> unit(0, 1);
-  VecPt3d points;
-  VecInt cells;
-  for (int row = 0; row <= side; ++row)
-  {
-    for (int column = 0; column <= side; ++column)
-    {
-      points.push_back({500000 + column + .5 * (unit(random) - .5),
-                        4000000 + row + .5 * (unit(random) - .5), unit(random)});
-      const double kind = unit(random);
-      if (row == 0 || column == 0 || kind < .08)
-        continue; // no cell, or a hole
-      const int ne = row * (side + 1) + column;
-      const int nw = ne - 1, se = ne - side - 1, sw = se - 1;
-      if (kind < .6)
-        cells.insert(cells.end(), {XMU_QUAD, 4, sw, se, ne, nw});
-      else
-        cells.insert(cells.end(), {XMU_TRIANGLE, 3, sw, se, ne, XMU_TRIANGLE, 3, sw, ne, nw});
-    }
-  }
   // The narrowest triangle, which sizes a tolerance, is one that a wide cell off to the side is
   // cut into: a dart, whose inner corner leaves only one way to cut it.
-  const int dart = static_cast<int>(points.size());
+  std::shared_ptr<XmUGrid> distorted = iDistortedGrid(30, random);
+  VecPt3d gridPoints = distorted->GetLocations();
+  VecInt gridCells = distorted->GetCellstream();
+  const int dart = static_cast<int>(gridPoints.size());
   for (const Pt3d& pt : {Pt3d(5.01, 0, 0), Pt3d(5, 10, 0), Pt3d(0, 0, 0), Pt3d(5.002, 3, 0),
                          Pt3d(20, 20, 0), Pt3d(21, 20, 0), Pt3d(21, 21, 0), Pt3d(20, 21, 0)})
-    points.push_back(pt + Pt3d(500040, 4000010, 0));
-  cells.insert(cells.end(), {XMU_QUAD, 4, dart, dart + 1, dart + 2, dart + 3, //
-                             XMU_QUAD, 4, dart + 4, dart + 5, dart + 6, dart + 7});
-  std::shared_ptr<XmUGrid> ugrid = XmUGrid::New(points, cells);
+    gridPoints.push_back(pt + Pt3d(500040, 4000010, 0));
+  gridCells.insert(gridCells.end(), {XMU_QUAD, 4, dart, dart + 1, dart + 2, dart + 3, //
+                                     XMU_QUAD, 4, dart + 4, dart + 5, dart + 6, dart + 7});
+  std::shared_ptr<XmUGrid> ugrid = XmUGrid::New(gridPoints, gridCells);
+  const VecPt3d& points = ugrid->GetLocations();
   BSHP<XmUGrid2dPolylineDataExtractor> whole =
     XmUGrid2dPolylineDataExtractor::New(ugrid, DataLocationEnum::LOC_POINTS);
   const XmCellIndex2d index(ugrid);
@@ -3562,6 +3619,138 @@ void XmGridTraceUnitTests::testNearbyCellsCutAStepWhereTheWholeGridDoes()
   }
   TS_ASSERT(leavingSteps > stepCount / 10); // or there was nothing to compare
 } // XmGridTraceUnitTests::testNearbyCellsCutAStepWhereTheWholeGridDoes
+//------------------------------------------------------------------------------
+/// \brief Verifies the field is what xmsextractor interpolates over the whole grid.
+///
+/// XmUGrid2dDataExtractor is what the tracer used to hold each step's x and y in, and stands
+/// here as the reference: for data on points and on cells, whose values at the points are
+/// averages of the active cells around them, with activity on either, on neither, and of no
+/// stated location, which is ignored. The time steps differ in activity, or do not, so that
+/// one search serves both. The answers have to be the same to the last bit.
+//------------------------------------------------------------------------------
+void XmGridTraceUnitTests::testFieldIsWhatTheWholeGridsExtractorGives()
+{
+  const int side = 20;
+  std::mt19937 random(23);
+  std::uniform_real_distribution<double> unit(0, 1);
+  std::shared_ptr<XmUGrid> ugrid = iDistortedGrid(side, random);
+  VecPt3d pts;
+  for (int i = 0; i < 1000; ++i)
+    pts.push_back({500000 + side * unit(random), 4000000 + side * unit(random), 0});
+
+  auto countAt = [&](DataLocationEnum a_loc) {
+    return a_loc == DataLocationEnum::LOC_POINTS ? ugrid->GetPointCount() : ugrid->GetCellCount();
+  };
+  // Whether each location is active, most being so.
+  auto someActivity = [&](DataLocationEnum a_loc) {
+    DynBitset activity(countAt(a_loc));
+    for (size_t i = 0; i < activity.size(); ++i)
+      activity[i] = unit(random) < .9;
+    return activity;
+  };
+  // One component of the field at pts, as the extractor gives it.
+  auto extract = [&](const VecPt3d& a_vectors, double Pt3d::*a_component, DataLocationEnum a_loc,
+                     const DynBitset& a_activity, DataLocationEnum a_activityLoc) {
+    VecFlt scalars;
+    for (const Pt3d& vector : a_vectors)
+      scalars.push_back(static_cast<float>(vector.*a_component));
+    BSHP<XmUGrid2dDataExtractor> extractor = XmUGrid2dDataExtractor::New(ugrid);
+    extractor->SetNoDataValue(XM_NODATA);
+    if (a_loc == DataLocationEnum::LOC_POINTS)
+      extractor->SetGridPointScalars(scalars, a_activity, a_activityLoc);
+    else
+      extractor->SetGridCellScalars(scalars, a_activity, a_activityLoc);
+    extractor->SetExtractLocations(pts);
+    VecFlt values;
+    extractor->ExtractData(values);
+    return values;
+  };
+
+  for (const DataLocationEnum loc : {DataLocationEnum::LOC_POINTS, DataLocationEnum::LOC_CELLS})
+  {
+    for (const DataLocationEnum activityLoc :
+         {DataLocationEnum::LOC_POINTS, DataLocationEnum::LOC_CELLS, DataLocationEnum::LOC_UNKNOWN})
+    {
+      for (const bool sameActivity : {true, false})
+      {
+        const DynBitset activity1 = someActivity(activityLoc);
+        const DynBitset activity2 = sameActivity ? activity1 : someActivity(activityLoc);
+        VecPt3d vectors1, vectors2;
+        for (int i = 0; i < countAt(loc); ++i)
+        {
+          vectors1.push_back({unit(random), unit(random), 0});
+          vectors2.push_back({unit(random), unit(random), 0});
+        }
+        BSHP<XmGridTrace> tracer = XmGridTrace::New(ugrid);
+        tracer->AddGridScalarsAtTime(vectors1, loc, activity1, activityLoc, 0);
+        tracer->AddGridScalarsAtTime(vectors2, loc, activity2, activityLoc, 10);
+        VecPt3d at1, at2, field1, field2;
+        tracer->SampleVectors(pts, 0, at1, field1);
+        tracer->SampleVectors(pts, 10, at2, field2);
+
+        const VecFlt x1 = extract(vectors1, &Pt3d::x, loc, activity1, activityLoc);
+        const VecFlt y1 = extract(vectors1, &Pt3d::y, loc, activity1, activityLoc);
+        const VecFlt x2 = extract(vectors2, &Pt3d::x, loc, activity2, activityLoc);
+        const VecFlt y2 = extract(vectors2, &Pt3d::y, loc, activity2, activityLoc);
+        VecPt3d expectedAt, expected1, expected2;
+        for (size_t i = 0; i < pts.size(); ++i)
+        {
+          if (x1[i] == XM_NODATA || x2[i] == XM_NODATA)
+            continue;
+          expectedAt.push_back(pts[i]);
+          expected1.push_back({x1[i], y1[i], 0});
+          expected2.push_back({x2[i], y2[i], 0});
+        }
+        TS_ASSERT(expectedAt.size() > pts.size() / 3);
+        TS_ASSERT(expectedAt.size() < pts.size());
+        TS_ASSERT_EQUALS(expectedAt, at1);
+        TS_ASSERT_EQUALS(expectedAt, at2);
+        TS_ASSERT_EQUALS(expected1, field1);
+        TS_ASSERT_EQUALS(expected2, field2);
+      }
+    }
+  }
+} // XmGridTraceUnitTests::testFieldIsWhatTheWholeGridsExtractorGives
+//------------------------------------------------------------------------------
+/// \brief Verifies a time step that is not the grid's size is refused, whichever array it is,
+///        and leaves the ones already loaded as they were.
+//------------------------------------------------------------------------------
+void XmGridTraceUnitTests::testTimeStepOfTheWrongSizeIsRefused()
+{
+  std::shared_ptr<XmUGrid> ugrid = iCreateTwoTriangleUGrid(); // 4 points and 2 cells
+  BSHP<XmGridTrace> tracer = XmGridTrace::New(ugrid);
+  const DataLocationEnum onPoints = DataLocationEnum::LOC_POINTS;
+  const DataLocationEnum onCells = DataLocationEnum::LOC_CELLS;
+  tracer->AddGridScalarsAtTime(VecPt3d(4, {1, 0, 0}), onPoints, DynBitset(), onPoints, 0);
+  tracer->AddGridScalarsAtTime(VecPt3d(4, {3, 0, 0}), onPoints, DynBitset(), onPoints, 10);
+
+  const DynBitset three(3);
+  auto message = [&](int a_scalarCount, DataLocationEnum a_scalarLoc, const DynBitset& a_activity,
+                     DataLocationEnum a_activityLoc) {
+    try
+    {
+      tracer->AddGridScalarsAtTime(VecPt3d(a_scalarCount, {9, 9, 0}), a_scalarLoc, a_activity,
+                                   a_activityLoc, 20);
+    }
+    catch (const std::invalid_argument& e)
+    {
+      return std::string(e.what());
+    }
+    return std::string("not refused");
+  };
+  TS_ASSERT_EQUALS("Invalid point scalar size in 2D data extractor.",
+                   message(2, onPoints, DynBitset(), onPoints));
+  TS_ASSERT_EQUALS("Invalid cell scalar size in 2D data extractor.",
+                   message(4, onCells, DynBitset(), onPoints));
+  TS_ASSERT_EQUALS("Invalid point activity size in 2D data extractor.",
+                   message(4, onPoints, three, onPoints));
+  TS_ASSERT_EQUALS("Invalid cell activity size in 2D data extractor.",
+                   message(4, onPoints, three, onCells));
+
+  VecPt3d at, field;
+  tracer->SampleVectors({{.5, .25, 0}}, 5, at, field);
+  TS_ASSERT_DELTA_VECPT3D(VecPt3d({{2, 0, 0}}), field, 1e-9);
+} // XmGridTraceUnitTests::testTimeStepOfTheWrongSizeIsRefused
 //------------------------------------------------------------------------------
 /// \brief Verifies SampleVectors reports the field at points it never traces.
 ///
@@ -4059,17 +4248,16 @@ void XmGridTraceUnitTests::testPeakSpeedIgnoresInactivePoints()
   std::vector<XmGridTraceExitEnum> reasons;
   tracer->GetTraceResults(traces, times, reasons);
   TS_ASSERT_EQUALS((int)GTEXIT_WAITING_FOR_TIME_STEP, (int)reasons[0]);
-  // 1e-6 rather than tighter: the extractor holds the field as float, and 1e-5f is short of
+  // 1e-6 rather than tighter: the tracer holds the field as float, and 1e-5f is short of
   // 1e-5 by a few parts in 1e8.
   TS_ASSERT_DELTA(0.6, traces[0].back().x, 1e-6);
 } // XmGridTraceUnitTests::testPeakSpeedIgnoresInactivePoints
 //------------------------------------------------------------------------------
 /// \brief test that an activity bitset shorter than the grid is read within its bounds
 ///
-/// The extractors see the activity before iCellActivity does, and what they make of one that
-/// is too short is not visible from this library. So the bounds tests are the only thing
-/// between a short bitset and a read past its end, and nothing reaching iCellActivity through
-/// the public API can exercise them. This calls it directly, the way testDotProduct calls
+/// AddGridScalarsAtTime refuses one that is too short before iCellActivity sees it, so nothing
+/// reaching iCellActivity through the public API can exercise its bounds tests. This calls it
+/// directly, the way testDotProduct calls
 /// iGetDirAsCosTheta, and pins what the missing entries are taken to mean.
 //------------------------------------------------------------------------------
 void XmGridTraceUnitTests::testCellActivityStaysInsideAShortBitset()
@@ -5120,11 +5308,14 @@ void XmGridTraceUnitTests::testDistanceBudgetSpentBeforeTheBoundary()
 /// measured separately because they exercise different code:
 ///
 ///   interior  seeds far enough from the edge that no trace can reach it -- the pure
-///             stepping cost, one point-location search per triangulation per step
+///             stepping cost, one point-location search a step where, as here, one serves
+///             both time steps
 ///   boundary  seeds in a band along the edge, so traces run out of the domain and pay for
-///             finding where: indexing the grid's cells, once per tracer, and then for each
-///             step that leaves an XmUGrid2dPolylineDataExtractor of the cells near it
+///             finding where: for each step that leaves, an XmUGrid2dPolylineDataExtractor
+///             of the cells near it
 ///   mixed     seeds spread over the whole domain -- what the display actually does
+///
+/// The first lookup is timed apart from them, because it indexes the grid's cells for the rest.
 ///
 /// Reported alongside wall time is the point-location search count, so a later optimization
 /// can be shown to have removed searches rather than merely found a faster machine.
@@ -5173,25 +5364,11 @@ void XmGridTraceUnitTests::testTraceBenchmark()
   const double gridSeconds = std::chrono::duration<double>(gridBuilt - setupStart).count();
   const double scalarSeconds = std::chrono::duration<double>(setupEnd - gridBuilt).count();
 
-  // Break the per-timestep setup cost into its parts. This decides whether two timesteps
-  // with *different* cell activity can share one triangulation: activity is not baked into
-  // the triangles, it is latched onto the search object (XmUGridTriangles2d.cpp:146-164),
-  // so the question is whether flipping it per query is cheaper than triangulating twice.
-  DynBitset benchActivity;
-  benchActivity.resize(grid.m_ugrid->GetCellCount(), true);
-
-  BSHP<XmUGridTriangles2d> tris = XmUGridTriangles2d::New();
-  const auto triStart = std::chrono::steady_clock::now();
-  tris->BuildTriangles(*grid.m_ugrid, XmUGridTriangles2d::PO_CENTROIDS_ONLY);
-  const auto triBuilt = std::chrono::steady_clock::now();
-  tris->SetCellActivity(benchActivity); // first call also builds the GmTriSearch R-tree
-  const auto searchBuilt = std::chrono::steady_clock::now();
-  tris->SetCellActivity(benchActivity); // second call is the activity mask alone
-  const auto activityFlipped = std::chrono::steady_clock::now();
-
-  const double triSeconds = std::chrono::duration<double>(triBuilt - triStart).count();
-  const double searchSeconds = std::chrono::duration<double>(searchBuilt - triBuilt).count();
-  const double flipSeconds = std::chrono::duration<double>(activityFlipped - searchBuilt).count();
+  VecPt3d lookedUpAt, lookedUp;
+  tracer->SampleVectors({{length / 2, length / 2, 0}}, 0.0, lookedUpAt, lookedUp);
+  TS_ASSERT_EQUALS(size_t(1), lookedUp.size());
+  const double firstLookupSeconds =
+    std::chrono::duration<double>(std::chrono::steady_clock::now() - setupEnd).count();
 
   std::cout << std::fixed << std::setprecision(3) << "\n=== XmGridTrace trace benchmark ===\n"
             << "  grid            " << cellsPerSide << "x" << cellsPerSide << " quads, "
@@ -5199,10 +5376,7 @@ void XmGridTraceUnitTests::testTraceBenchmark()
             << "  seeds per set   " << seedCount << "\n"
             << "  grid build      " << gridSeconds * 1e3 << " ms\n"
             << "  add 2 timesteps " << scalarSeconds * 1e3 << " ms\n"
-            << "  setup breakdown, one XmUGridTriangles2d:\n"
-            << "    BuildTriangles      " << triSeconds * 1e3 << " ms\n"
-            << "    + R-tree & activity " << searchSeconds * 1e3 << " ms\n"
-            << "    activity flip only  " << flipSeconds * 1e3 << " ms\n"
+            << "  first lookup    " << firstLookupSeconds * 1e3 << " ms\n"
             << std::flush;
 
   // No trace can travel maxTracingDistance from this band, so nothing exits the grid.
@@ -5250,9 +5424,6 @@ void XmGridTraceUnitTests::testTraceBenchmark()
   // in up to four.
   const double cellsPerStep = 2 * maxStep / (length / cellsPerSide) + 4 + 5;
   TS_ASSERT(boundaryLeavingStepCells <= boundaryLeavingSteps * cellsPerStep);
-  // Re-latching activity onto an existing search must stay cheaper than rebuilding the
-  // triangulation, or "share one triangulation and flip activity" is not even a candidate.
-  TS_ASSERT(flipSeconds < triSeconds);
   // Order-of-magnitude guard only. Measured at ~0.1 ms/seed; 10 ms leaves room for a
   // debug build on a loaded machine while still catching a real algorithmic regression.
   TS_ASSERT(mixed.m_seconds * 1e3 / seedCount < 10.0);

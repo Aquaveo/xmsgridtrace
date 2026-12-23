@@ -14,16 +14,19 @@ python_namespaced_dir = "gridtrace"
 library_sources = [
     "xmsgridtrace/gridtrace/XmGridTrace.cpp",
     "xmsgridtrace/gridtrace/detail/XmCellIndex2d.cpp",
+    "xmsgridtrace/gridtrace/detail/XmTriangleFinder2d.cpp",
 ]
 
 library_headers = [
     "xmsgridtrace/gridtrace/XmGridTrace.h",
     "xmsgridtrace/gridtrace/detail/XmCellIndex2d.h",
+    "xmsgridtrace/gridtrace/detail/XmTriangleFinder2d.h",
 ]
 
 testing_headers = [
     "xmsgridtrace/gridtrace/XmGridTrace.t.h",
     "xmsgridtrace/gridtrace/detail/XmCellIndex2d.t.h",
+    "xmsgridtrace/gridtrace/detail/XmTriangleFinder2d.t.h",
 ]
 
 pybind_sources = [

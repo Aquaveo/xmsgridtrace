@@ -169,6 +169,8 @@ public:
   /// \param[in] a_activity Whether each cell or point is active
   /// \param[in] a_activityLoc Whether the activities are assigned to cells or points
   /// \param[in] a_time The time of the scalars
+  /// \throws std::invalid_argument if a_scalars or a_activity is not one per point or cell of
+  ///         the grid, whichever it is said to be on. The time steps are left as they were.
   virtual void AddGridScalarsAtTime(const VecPt3d& a_scalars,
                                     DataLocationEnum a_scalarLoc,
                                     const xms::DynBitset& a_activity,
@@ -297,7 +299,7 @@ public:
   /// \brief The field at each of a set of points that has one, without tracing any of them
   ///
   /// The interpolation a trace step already performs -- one point-location search per
-  /// point against the cached triangulation, then the two bracketing time steps blended
+  /// point among the grid's triangles, then the two bracketing time steps blended
   /// at a_time -- exposed for callers that want the field rather than a path through it.
   ///
   /// The case this exists for is a display that draws a glyph per position on a moving
@@ -376,7 +378,7 @@ public:
   /// that draws one glyph per cell puts the glyph.
   ///
   /// A point seed traces only if some cell around it is active, and a cell seed only if the
-  /// cell itself is, where a cell is active as the field's extractor decides it: from cell
+  /// cell itself is, where a cell is active as it is for looking the field up: from cell
   /// activity as given, or from point activity as a cell whose points are all active. The seed
   /// must be active at both loaded time steps. That is judged by the index, not by where the
   /// seed lands, so a caller can tell from its own activity which seeds cannot trace. It is
