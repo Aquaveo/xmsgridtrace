@@ -171,44 +171,44 @@ double iPeakSpeed(const XmUGrid& a_ugrid,
                   DataLocationEnum a_scalarLoc,
                   const std::vector<char>& a_cellActive)
 {
-  const int cellCount = a_ugrid.GetCellCount();
+  // Two values that are not speeds give 0, which raises no peak. XM_NODATA is what stands for a
+  // field that cannot be interpolated, so a caller handing it back is passing a marker rather
+  // than a velocity. A non-finite square comes from an infinity or a NaN in the input, and has
+  // no ordering to take a maximum over.
+  auto speedSquared = [](const Pt3d& a_vector) {
+    if (EQ_TOL(a_vector.x, XM_NODATA, 1) || EQ_TOL(a_vector.y, XM_NODATA, 1))
+      return 0.0;
+    const double squared = a_vector.x * a_vector.x + a_vector.y * a_vector.y;
+    return std::isfinite(squared) ? squared : 0.0;
+  };
 
   double peakSquared = 0.0;
-  // Two values that are not speeds are skipped rather than counted. XM_NODATA is what stands
-  // for a field that cannot be interpolated, so a caller handing it back is passing a
-  // marker rather than a velocity. A non-finite square comes from an infinity or a NaN in the
-  // input, and has no ordering to take a maximum over.
-  auto consider = [&](const Pt3d& a_vector) {
-    if (EQ_TOL(a_vector.x, XM_NODATA, 1) || EQ_TOL(a_vector.y, XM_NODATA, 1))
-      return;
-    const double speedSquared = a_vector.x * a_vector.x + a_vector.y * a_vector.y;
-    if (std::isfinite(speedSquared) && speedSquared > peakSquared)
-      peakSquared = speedSquared;
-  };
   // Point data only for LOC_POINTS, because that is the one location the field is looked up in
   // as point data -- every other location, LOC_UNKNOWN included, is read as one vector per
   // cell.
   if (a_scalarLoc == DataLocationEnum::LOC_POINTS)
   {
-    VecInt cellPoints;
-    for (int cellIdx = 0; cellIdx < cellCount; ++cellIdx)
+    VecInt adjacentCells;
+    const int pointCount = std::min(a_ugrid.GetPointCount(), (int)a_scalars.size());
+    for (int pointIdx = 0; pointIdx < pointCount; ++pointIdx)
     {
-      if (!a_cellActive[cellIdx])
+      // Only a point that would raise the peak has its cells looked at, which few do.
+      const double squared = speedSquared(a_scalars[pointIdx]);
+      if (squared <= peakSquared)
         continue;
-      a_ugrid.GetCellPoints(cellIdx, cellPoints);
-      for (int pointIdx : cellPoints)
-      {
-        if (pointIdx >= 0 && pointIdx < (int)a_scalars.size())
-          consider(a_scalars[pointIdx]);
-      }
+      a_ugrid.GetPointAdjacentCells(pointIdx, adjacentCells);
+      if (std::any_of(adjacentCells.begin(), adjacentCells.end(),
+                      [&](int a_cellIdx) { return a_cellActive[a_cellIdx] != 0; }))
+        peakSquared = squared;
     }
   }
   else
   {
-    for (int cellIdx = 0; cellIdx < cellCount && cellIdx < (int)a_scalars.size(); ++cellIdx)
+    const int cellCount = std::min(a_ugrid.GetCellCount(), (int)a_scalars.size());
+    for (int cellIdx = 0; cellIdx < cellCount; ++cellIdx)
     {
       if (a_cellActive[cellIdx])
-        consider(a_scalars[cellIdx]);
+        peakSquared = std::max(peakSquared, speedSquared(a_scalars[cellIdx]));
     }
   }
   return sqrt(peakSquared);
@@ -4252,6 +4252,34 @@ void XmGridTraceUnitTests::testPeakSpeedIgnoresInactivePoints()
   // 1e-5 by a few parts in 1e8.
   TS_ASSERT_DELTA(0.6, traces[0].back().x, 1e-6);
 } // XmGridTraceUnitTests::testPeakSpeedIgnoresInactivePoints
+//------------------------------------------------------------------------------
+/// \brief Verifies a point that is in no cell does not set the field's speed scale either.
+///
+/// Nothing is inactive here, so only the grid says that the vector at the loose point can never
+/// be interpolated. Counted, it would stop the seed at its first step, as in
+/// testPeakSpeedIgnoresInactivePoints.
+//------------------------------------------------------------------------------
+void XmGridTraceUnitTests::testPeakSpeedIgnoresPointsInNoCell()
+{
+  const VecPt3d points = {{0, 0, 0}, {40, 0, 0}, {40, 40, 0}, {0, 40, 0}, {60, 60, 0}};
+  BSHP<XmGridTrace> tracer = XmGridTrace::New(XmUGrid::New(points, {XMU_QUAD, 4, 0, 1, 2, 3}));
+  tracer->SetMaxChangeDistance(0.5);
+  VecPt3d vectors(points.size(), Pt3d(1e-5, 0.0, 0.0));
+  vectors.back() = Pt3d(1e6, 0.0, 0.0);
+  for (const double time : {0.0, 1e4})
+  {
+    tracer->AddGridScalarsAtTime(vectors, DataLocationEnum::LOC_POINTS, DynBitset(),
+                                 DataLocationEnum::LOC_POINTS, time);
+  }
+
+  VecPt3d trace;
+  VecDbl times;
+  tracer->TracePoint({0.5, 5.5, 0.0}, 0.0, trace, times);
+  TS_ASSERT_EQUALS((int)GTEXIT_WAITING_FOR_TIME_STEP, (int)tracer->GetExitReason());
+  TS_ASSERT_EQUALS(false, trace.empty());
+  if (!trace.empty())
+    TS_ASSERT_DELTA(0.6, trace.back().x, 1e-6);
+} // XmGridTraceUnitTests::testPeakSpeedIgnoresPointsInNoCell
 //------------------------------------------------------------------------------
 /// \brief test that an activity bitset shorter than the grid is read within its bounds
 ///

@@ -150,9 +150,10 @@ class GridTrace(object):
         Keeps the previous step and drops the one before that, for a maximum of two time steps.
 
         Args:
-            scalars (iterable): The velocity vectors
+            scalars (iterable): The velocity vectors, each of two or three numbers. For a large grid pass
+                a numpy array of float32 or float64, which is read far faster than lists are
             scalar_loc (str): Where the vectors are assigned. One of 'points', 'cells', or 'unknown'
-            cell_activity (iterable): Whether each cell or point is active
+            cell_activity (iterable): Whether each cell or point is active. Empty means they all are
             activity_loc (str): Where the activities are assigned. One of 'points', 'cells', or 'unknown'
             time (float): The time of the scalars
         """

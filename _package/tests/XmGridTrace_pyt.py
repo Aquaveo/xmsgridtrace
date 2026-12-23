@@ -1,7 +1,9 @@
 """Test GridTrace."""
 
 # 1. Standard Python modules
+import itertools
 import unittest
+import warnings
 
 # 2. Third party modules
 import numpy as np
@@ -655,6 +657,62 @@ class TestGridTrace(unittest.TestCase):
             tracer.add_grid_scalars_at_time(scalars, "cells", [], "nodes", 20)
         tracer.add_grid_scalars_at_time(scalars, "unknown", [], "cells", 30)
         tracer.add_grid_scalars_at_time(scalars, "cells", [], "unknown", 40)
+
+    def test_add_grid_scalars_at_time_reads_arrays_as_it_does_lists(self):
+        """An array gives the field its values give as lists, however it is laid out."""
+        # Not exact in float32, and with a z the tracer ignores.
+        rows = [(.1, .7, 3), (.2, -.3, 3), (1 / 3, .9, 3), (-.6, 1e-3, 3)]
+        points = [(.5, .5, 0), (.25, .75, 0), (.9, .1, 0)]
+
+        def field(scalars):
+            tracer = GridTrace(self.default_two_triangle_ugrid())
+            for time in (0, 10):
+                tracer.add_grid_scalars_at_time(scalars, 'points', [], 'points', time)
+            positions, vectors = tracer.sample_vectors(points, 5)
+            self.assertEqual(len(points), len(positions))
+            return vectors
+
+        for dtype in (np.float32, np.float64, np.float16, '>f8'):
+            array = np.array(rows, dtype=dtype)
+            layouts = {
+                'three columns': array,
+                'two columns': array[:, :2],
+                'by columns': np.asfortranarray(array),
+                'every other row': np.repeat(array, 2, axis=0)[::2],
+                'backwards': array[::-1].copy()[::-1],
+            }
+            for name, scalars in layouts.items():
+                with self.subTest(dtype=dtype, layout=name):
+                    np.testing.assert_array_equal(field(array.tolist()), field(scalars))
+
+    def test_add_grid_scalars_at_time_does_not_read_what_a_mask_hides(self):
+        """A masked value is missing, as NaN is in a list, whatever is in memory behind the mask."""
+        rows = [(.1, .7, 3), (.2, -.3, 3), (1 / 3, .9, 3), (-.6, 1e-3, 3)]
+        points = [(.5, .5, 0), (.25, .75, 0), (.9, .1, 0)]
+
+        def field(scalars):
+            tracer = GridTrace(self.default_two_triangle_ugrid())
+            for time in (0, 10):
+                tracer.add_grid_scalars_at_time(scalars, 'points', [], 'points', time)
+            return tracer.sample_vectors(points, 5)
+
+        masked = np.ma.array(np.array(rows, dtype=np.float32))
+        masked[2, 0] = np.ma.masked
+        missing = np.array(rows, dtype=np.float32)
+        missing[2, 0] = np.nan
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)  # numpy's, of the masked value becoming NaN
+            from_masked = field(masked)
+        for expected, actual in zip(field(missing.tolist()), from_masked):
+            np.testing.assert_array_equal(expected, actual)
+        self.assertNotEqual(len(points), len(from_masked[0]))
+
+    def test_add_grid_scalars_at_time_refuses_arrays_of_the_wrong_shape(self):
+        """An array without a vector for each point raises rather than being read as one that has."""
+        tracer = GridTrace(self.default_two_triangle_ugrid())
+        for dtype, shape in itertools.product((np.float32, np.float64), ((3, 3), (5, 2), (0, 3), (4, 4), (4,))):
+            with self.subTest(dtype=dtype, shape=shape), self.assertRaises((ValueError, TypeError, RuntimeError)):
+                tracer.add_grid_scalars_at_time(np.ones(shape, dtype), 'points', [], 'points', 0)
 
     def create_raised_corner(self, loc):
         """Create a tracer over a 10 x 10 quad with corner (10, 10) raised to 10.

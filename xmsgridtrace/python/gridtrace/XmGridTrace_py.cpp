@@ -36,6 +36,47 @@ xms::DataLocationEnum iLocFromString(const std::string& a_loc)
     return xms::DataLocationEnum::LOC_CELLS;
   return xms::DataLocationEnum::LOC_UNKNOWN;
 } // iLocFromString
+//------------------------------------------------------------------------------
+/// \brief Reads vectors from a numpy array of float32, straight from its memory.
+/// \param[in] a_vectors What the caller passed
+/// \param[out] a_out The vectors, with a z of 0 where the array has no third column. Left alone
+///            if the array is not one of these.
+/// \return True if a_vectors is an array of float32 with two or three columns
+//------------------------------------------------------------------------------
+bool iVectorsFromFloatArray(const py::iterable& a_vectors, xms::VecPt3d& a_out)
+{
+  if (!py::isinstance<py::array_t<float>>(a_vectors))
+    return false;
+  const auto array = py::reinterpret_borrow<py::array_t<float>>(a_vectors);
+  if (array.ndim() != 2 || (array.shape(1) != 2 && array.shape(1) != 3))
+    return false;
+  const auto rows = array.unchecked<2>();
+  const bool hasZ = rows.shape(1) == 3;
+  a_out.resize(rows.shape(0));
+  for (py::ssize_t i = 0; i < rows.shape(0); ++i)
+    a_out[i] = xms::Pt3d(rows(i, 0), rows(i, 1), hasZ ? rows(i, 2) : 0.0);
+  return true;
+} // iVectorsFromFloatArray
+//------------------------------------------------------------------------------
+/// \brief Reads a time step's vectors.
+///
+/// A whole grid's worth is millions, so a plain array is read from its memory rather than one
+/// Python object at a time. xmscore does that for float64 but not for float32, which is what
+/// datasets hold. A subclass goes the slow way, as anything else iterable does: a masked array's
+/// memory, for one, says nothing of its mask.
+/// \param[in] a_vectors The vectors: an array, or an iterable of iterables
+/// \return The vectors
+//------------------------------------------------------------------------------
+boost::shared_ptr<xms::VecPt3d> iVectorsFromPy(const py::iterable& a_vectors)
+{
+  if (py::type::handle_of(a_vectors).is(py::module_::import("numpy").attr("ndarray")))
+  {
+    boost::shared_ptr<xms::VecPt3d> vectors(new xms::VecPt3d);
+    if (iVectorsFromFloatArray(a_vectors, *vectors))
+      return vectors;
+  }
+  return xms::VecPt3dFromPyIter(a_vectors);
+} // iVectorsFromPy
 } // namespace
 
 //----- Python Interface -------------------------------------------------------
@@ -272,11 +313,12 @@ void initXmGridTrace(py::module &m) {
       for a maximum of two time steps.
 
       Args:
-          scalars (iterable): The velocity vectors.
+          scalars (iterable): The velocity vectors. A numpy array of floats, with a row for each
+              and two or three columns, is much the fastest to pass for a large grid.
 
           scalar_loc (string): Whether the vectors are assigned to cells or points.
 
-          cell_activity (iterable): Whether each cell or point is active.
+          cell_activity (iterable): Whether each cell or point is active. Empty means all are.
 
           activity_loc (string): Whether the activities are assigned to cells or points.
 
@@ -305,8 +347,7 @@ void initXmGridTrace(py::module &m) {
               throw py::value_error(msg);
             }
 
-            boost::shared_ptr<xms::VecPt3d> scalars = 
-              xms::VecPt3dFromPyIter(vel_scalars);
+            boost::shared_ptr<xms::VecPt3d> scalars = iVectorsFromPy(vel_scalars);
             xms::DynBitset activity = xms::DynamicBitsetFromPyIter(cell_activity);
             self.AddGridScalarsAtTime(*scalars, scalar_loc_e, activity,
               activity_loc_e, time);
