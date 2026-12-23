@@ -45,7 +45,8 @@ public:
   void testRedundantContinueDoesNotStallTrace();
   void testSeedReleasedAfterWindowWaitsThenTraces();
   void testDataLocationChangeIsNotShared();
-  void testBoundaryExtractorIsCached();
+  void testLeavingStepUsesOnlyNearbyCells();
+  void testNearbyCellsCutAStepWhereTheWholeGridDoes();
   void testSampleVectorsReportsTheFieldWithoutTracing();
   void testSampleVectorsBlendsBetweenTimeSteps();
   void testSampleVectorsNeedsTwoTimeSteps();
