@@ -60,6 +60,7 @@ public:
   void testPassingCalmWaitsInsteadOfStopping();
   void testReversalBetweenStepsDependsOnMinDeltaTime();
   void testPeakSpeedIgnoresInactivePoints();
+  void testPeakSpeedIgnoresPointsInNoCell();
   void testCellActivityStaysInsideAShortBitset();
   void testSeedReleasedAtWindowEndDerivesItsFirstStep();
   void testIndexSeedsStartAtPoints();
