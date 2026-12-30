@@ -11,6 +11,7 @@
 
 // 3. Standard library headers
 #include <memory>
+#include <optional>
 
 // 4. External library headers
 
@@ -56,8 +57,9 @@ private:
   std::unique_ptr<const Bins> m_bins;       ///< The cells, by where they are
   double m_boxTolerance = 0;                ///< How far each side of a cell's box is moved out
   double m_segmentPad = 0;                  ///< How near a segment a cell's box counts as on it
-  VecInt m_extremeCells;  ///< The outermost cells and the one with the narrowest triangle
   VecInt m_extremePoints; ///< The outermost points, whether or not a cell uses them
+  /// The outermost cells and the one with the narrowest triangle, once they have been asked for
+  mutable std::optional<VecInt> m_extremeCells;
 }; // XmCellIndex2d
 
 } // namespace xms

@@ -39,6 +39,7 @@ public:
   void testExtremeCellsHoldTheNarrowestTriangleOfAnyGrid();
   void testCellOfManyPointsCouldBeNarrower();
   void testFewCellsAreCutToFindTheNarrowestTriangle();
+  void testCellsAreCutOnlyWhenTheExtremeOnesAreAskedFor();
   void testEndlessLineOfCellsTakesOneBin();
   void testOverlappingCellsAreAllFound();
 };

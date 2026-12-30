@@ -645,6 +645,35 @@ class TestGridTrace(unittest.TestCase):
                 traces, _times, _reasons = tracer.get_trace_results()
                 self.assertEqual(0, len(traces))
 
+    def test_add_grid_scalars_at_time_rejects_the_wrong_number_of_values(self):
+        """Vectors or activity not one per point or cell raise, and the time steps stay as they were."""
+        tracer = GridTrace(self.default_two_triangle_ugrid())  # 4 points and 2 cells
+        for time in (0, 10):
+            tracer.add_grid_scalars_at_time([(1, 0, 0)] * 4, 'points', [], 'points', time)
+        cases = {
+            'vectors on points': (3, 'points', [], 'points'),
+            'vectors on cells': (4, 'cells', [], 'cells'),
+            'activity on points': (4, 'points', [True] * 2, 'points'),
+            'activity on cells': (4, 'points', [True] * 4, 'cells'),
+        }
+        for name, (count, scalar_loc, activity, activity_loc) in cases.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, 'size'):
+                    tracer.add_grid_scalars_at_time([(2, 0, 0)] * count, scalar_loc, activity, activity_loc, 20)
+                _, vectors = tracer.sample_vectors([(.5, .5, 0)], 10)
+                np.testing.assert_array_equal([(1, 0, 0)], vectors)
+
+    def test_add_grid_scalars_at_time_ignores_activity_of_unknown_location(self):
+        """Activity that is not said to be on points or cells turns nothing off, whatever its size."""
+        points = [(.5, .5, 0), (.25, .75, 0), (.9, .1, 0)]
+        for size in (2, 3, 4):
+            with self.subTest(size=size):
+                tracer = GridTrace(self.default_two_triangle_ugrid())
+                for time in (0, 10):
+                    tracer.add_grid_scalars_at_time([(1, 0, 0)] * 4, 'points', [False] * size, 'unknown', time)
+                positions, _ = tracer.sample_vectors(points, 5)
+                self.assertEqual(len(points), len(positions))
+
     def test_add_grid_scalars_at_time_rejects_an_unrecognised_location(self):
         """A location that is not 'points', 'cells' or 'unknown' raises; 'unknown' does not."""
         tracer = self.create_half_inactive_two_cell()
