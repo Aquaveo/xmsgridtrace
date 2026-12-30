@@ -97,6 +97,10 @@ class XmGridTrace
 {
 public:
   /// \brief Construct XmGridTrace for a UGrid.
+  ///
+  /// The tracer keeps the grid rather than a copy of it, along with what it learns of where the
+  /// cells are, some of it from the first trace on. Changing the grid's points or cells after
+  /// this makes that wrong, and traces with it: make a new tracer instead.
   /// \param[in] a_ugrid a ugrid
   static BSHP<XmGridTrace> New(std::shared_ptr<XmUGrid> a_ugrid);
 

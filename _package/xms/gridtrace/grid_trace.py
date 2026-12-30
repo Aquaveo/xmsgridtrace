@@ -19,7 +19,8 @@ class GridTrace(object):
         """Constructor.
 
         Args:
-            ugrid (UGrid): The ugrid the point is traced through
+            ugrid (UGrid): The ugrid the point is traced through. It is kept rather than copied, so make a new
+                tracer after changing its points or cells
             vector_multiplier (float): Scale applied to the velocity vectors
             max_tracing_time (float): Maximum time a trace is allowed to run
             max_tracing_distance (float): Maximum distance a trace is allowed to cover
