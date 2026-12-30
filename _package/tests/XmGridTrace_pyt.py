@@ -1,7 +1,9 @@
 """Test GridTrace."""
 
 # 1. Standard Python modules
+import itertools
 import unittest
+import warnings
 
 # 2. Third party modules
 import numpy as np
@@ -26,6 +28,11 @@ class TestGridTrace(unittest.TestCase):
     time step. Positions were already compared approximately; times now match.
     """
 
+    # A vector for each point of the two triangle grid, not exact in float32 and with a z the tracer ignores
+    POINT_VECTORS = [(.1, .7, 3), (.2, -.3, 3), (1 / 3, .9, 3), (-.6, 1e-3, 3)]
+    # On the edge between the two triangles, in the second and in the first
+    SAMPLE_POINTS = [(.5, .5, 0), (.25, .75, 0), (.9, .1, 0)]
+
     def default_two_triangle_ugrid(self):
         """Create the two triangle grid the fixtures below are built on.
 
@@ -36,6 +43,20 @@ class TestGridTrace(unittest.TestCase):
         cells = [UGrid.cell_type_enum.TRIANGLE, 3, 0, 1, 2,
                  UGrid.cell_type_enum.TRIANGLE, 3, 2, 3, 0]
         return UGrid(points, cells)
+
+    def sample_point_vectors(self, scalars):
+        """Sample the field that the given vectors make on the two triangle grid.
+
+        Args:
+            scalars (iterable): A vector for each point of the grid
+
+        Returns:
+            tuple: Those of SAMPLE_POINTS that have a value, and the vector at each
+        """
+        tracer = GridTrace(self.default_two_triangle_ugrid())
+        for time in (0, 10):
+            tracer.add_grid_scalars_at_time(scalars, 'points', [], 'points', time)
+        return tracer.sample_vectors(self.SAMPLE_POINTS, 5)
 
     def pin_legacy_first_step(self, tracer):
         """Pin the first step to the fixed 1.0 a test's expected values were computed with.
@@ -684,6 +705,56 @@ class TestGridTrace(unittest.TestCase):
             tracer.add_grid_scalars_at_time(scalars, "cells", [], "nodes", 20)
         tracer.add_grid_scalars_at_time(scalars, "unknown", [], "cells", 30)
         tracer.add_grid_scalars_at_time(scalars, "cells", [], "unknown", 40)
+
+    def test_add_grid_scalars_at_time_reads_arrays_as_it_does_lists(self):
+        """An array gives the field its values give as lists, however it is laid out."""
+        for dtype in (np.float32, np.float64, np.float16, '>f4', '>f8'):
+            array = np.array(self.POINT_VECTORS, dtype=dtype)
+            layouts = {
+                'three columns': array,
+                'two columns': array[:, :2],
+                'by columns': np.asfortranarray(array),
+                'every other row': np.repeat(array, 2, axis=0)[::2],
+                'backwards': array[::-1].copy()[::-1],
+            }
+            for name, scalars in layouts.items():
+                with self.subTest(dtype=dtype, layout=name):
+                    _, expected = self.sample_point_vectors(array.tolist())
+                    positions, vectors = self.sample_point_vectors(scalars)
+                    self.assertEqual(len(self.SAMPLE_POINTS), len(positions))
+                    np.testing.assert_array_equal(expected, vectors)
+
+    def test_add_grid_scalars_at_time_does_not_read_what_a_mask_hides(self):
+        """A masked value is missing, as NaN is in a list, whatever is in memory behind the mask."""
+        for dtype in (np.float32, np.float64):
+            with self.subTest(dtype=dtype):
+                # Only the first triangle uses point 1, so the second still has a field without it.
+                masked = np.ma.array(np.array(self.POINT_VECTORS, dtype=dtype))
+                masked[1, 0] = np.ma.masked
+                missing = np.array(self.POINT_VECTORS, dtype=dtype)
+                missing[1, 0] = np.nan
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', UserWarning)  # numpy's, of the masked value becoming NaN
+                    positions, vectors = self.sample_point_vectors(masked)
+                expected_positions, expected_vectors = self.sample_point_vectors(missing.tolist())
+                np.testing.assert_array_equal(expected_positions, positions)
+                np.testing.assert_array_equal(expected_vectors, vectors)
+                self.assertIn([.25, .75, 0], positions.tolist())
+                self.assertNotIn([.9, .1, 0], positions.tolist())
+
+    def test_add_grid_scalars_at_time_refuses_arrays_of_the_wrong_shape(self):
+        """An array without a vector for each point raises rather than being read as one that has."""
+        tracer = GridTrace(self.default_two_triangle_ugrid())
+        refusals = {
+            (3, 3): (ValueError, 'size'),
+            (5, 2): (ValueError, 'size'),
+            (0, 3): (ValueError, 'size'),
+            (4, 4): (TypeError, 'tuple'),
+            (4,): (TypeError, 'iterable'),
+        }
+        for dtype, (shape, (error, message)) in itertools.product((np.float32, np.float64), refusals.items()):
+            with self.subTest(dtype=dtype, shape=shape), self.assertRaisesRegex(error, message):
+                tracer.add_grid_scalars_at_time(np.ones(shape, dtype), 'points', [], 'points', 0)
 
     def create_raised_corner(self, loc):
         """Create a tracer over a 10 x 10 quad with corner (10, 10) raised to 10.
