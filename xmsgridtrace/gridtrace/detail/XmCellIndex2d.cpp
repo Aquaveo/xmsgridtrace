@@ -349,6 +349,23 @@ private:
 }; // CellTriangles
 
 //------------------------------------------------------------------------------
+/// \brief The cells of a grid that an index is of.
+/// \param[in] a_ugrid The grid
+/// \return All of its 2D cells, ascending
+//------------------------------------------------------------------------------
+VecInt iCells2d(const XmUGrid& a_ugrid)
+{
+  VecInt cells;
+  const int cellCount = a_ugrid.GetCellCount();
+  cells.reserve(cellCount);
+  for (int cellIdx = 0; cellIdx < cellCount; ++cellIdx)
+  {
+    if (a_ugrid.GetCellDimension(cellIdx) == 2)
+      cells.push_back(cellIdx);
+  }
+  return cells;
+} // iCells2d
+//------------------------------------------------------------------------------
 /// \brief Finds the cell with the narrowest of all the triangles that cells are cut into.
 ///
 /// Cutting every cell would cost what the index is here to save, so only those are cut that could
@@ -798,6 +815,8 @@ void XmCellIndex2d::Bins::AddCellsInBinsAlong(const Pt3d& a_pt0,
 ///
 /// The index is of where the grid's points are when it is made. If they move after that, it is
 /// wrong.
+///
+/// Not thread safe: it keeps the extreme cells that it finds when they are first asked for.
 ////////////////////////////////////////////////////////////////////////////////
 //------------------------------------------------------------------------------
 /// \brief Indexes a grid's 2D cells.
@@ -817,16 +836,7 @@ XmCellIndex2d::XmCellIndex2d(std::shared_ptr<const XmUGrid> a_ugrid)
   m_boxes = std::make_unique<const CellBoxes>(*m_ugrid, m_boxTolerance);
   m_segmentPad = diagonal * kSegmentPadFactor;
 
-  VecInt cells;
-  const int cellCount = m_ugrid->GetCellCount();
-  cells.reserve(cellCount);
-  for (int cellIdx = 0; cellIdx < cellCount; ++cellIdx)
-  {
-    if (m_ugrid->GetCellDimension(cellIdx) == 2)
-      cells.push_back(cellIdx);
-  }
-  m_extremeCells = iExtremeCells(*m_ugrid, cells);
-  m_bins = std::make_unique<const Bins>(*m_boxes, cells, extents, 0);
+  m_bins = std::make_unique<const Bins>(*m_boxes, iCells2d(*m_ugrid), extents, 0);
 } // XmCellIndex2d::XmCellIndex2d
 //------------------------------------------------------------------------------
 /// \brief Destructor. Here, where the classes it deletes are defined.
@@ -878,11 +888,16 @@ void XmCellIndex2d::CellsAlongSegment(const Pt3d& a_pt0, const Pt3d& a_pt1, VecI
 /// Whatever sizes its tolerances by the extents of the cells it is given, or by the narrowest of
 /// the triangles they are cut into between their own points, sizes them by the whole grid's when
 /// these are among them. A cell too flat to be cut has no triangles, so it is never one of these.
+///
+/// They are found the first time they are asked for. In a grid where that takes cutting every cell
+/// -- see iCellWithNarrowestTriangle -- it takes many times as long as the rest of the index.
 /// \return Up to five cells, ascending
 //------------------------------------------------------------------------------
 const VecInt& XmCellIndex2d::ExtremeCells() const
 {
-  return m_extremeCells;
+  if (!m_extremeCells)
+    m_extremeCells = iExtremeCells(*m_ugrid, iCells2d(*m_ugrid));
+  return *m_extremeCells;
 } // XmCellIndex2d::ExtremeCells
 //------------------------------------------------------------------------------
 /// \brief The grid's points that are farthest west, south, east and north, whether or not a cell
@@ -1309,6 +1324,7 @@ void XmCellIndex2dUnitTests::testGridWithNoCellsFindsNone()
     cells = {7};
     index.CellsAlongSegment({0, 0, 0}, {1, 0, 0}, cells);
     TSM_ASSERT_EQUALS(grid.first, VecInt(), cells);
+    TSM_ASSERT_EQUALS(grid.first, VecInt(), index.ExtremeCells());
   }
 } // XmCellIndex2dUnitTests::testGridWithNoCellsFindsNone
 //------------------------------------------------------------------------------
@@ -1330,6 +1346,8 @@ void XmCellIndex2dUnitTests::testNotANumberIsNotFound()
                  {XMU_QUAD, 4, 0, 1, 2, 3, XMU_QUAD, 4, 1, 4, 5, 2}));
   spoiled.CellsAtPoint({.5, .5, 0}, cells);
   TS_ASSERT_EQUALS(VecInt({0}), cells);
+  const VecInt& extremes = spoiled.ExtremeCells();
+  TS_ASSERT(std::find(extremes.begin(), extremes.end(), 0) != extremes.end());
 } // XmCellIndex2dUnitTests::testNotANumberIsNotFound
 //------------------------------------------------------------------------------
 /// \brief A search of a graded mesh looks at a few cells, wherever in the mesh it is.
@@ -1507,6 +1525,7 @@ void XmCellIndex2dUnitTests::testFewCellsAreCutToFindTheNarrowestTriangle()
 {
   g_cellsCut = 0;
   const XmCellIndex2d even(iQuads(iEven(0, 1, 101), iEven(0, 1, 101)));
+  even.ExtremeCells();
   TS_ASSERT_LESS_THAN(g_cellsCut, 6); // the narrowest and outermost; no other could be narrower
   const double angle = XM_PI / 7;
   std::shared_ptr<XmUGrid> squares = iQuads(iEven(0, 1, 101), iEven(0, 1, 101));
@@ -1521,10 +1540,43 @@ void XmCellIndex2dUnitTests::testFewCellsAreCutToFindTheNarrowestTriangle()
   {
     g_cellsCut = 0;
     const XmCellIndex2d index(grid.second);
+    index.ExtremeCells();
     TSM_ASSERT(grid.first, g_cellsCut > 0);
     TSM_ASSERT_LESS_THAN(grid.first, g_cellsCut, 500); // of the 10,000
   }
 } // XmCellIndex2dUnitTests::testFewCellsAreCutToFindTheNarrowestTriangle
+//------------------------------------------------------------------------------
+/// \brief No cell is cut until the extreme ones are asked for, and none again after that.
+///
+/// Every cell here has a point on a side, so all of them are cut to find the narrowest triangle.
+/// Looking a point up needs none of that.
+//------------------------------------------------------------------------------
+void XmCellIndex2dUnitTests::testCellsAreCutOnlyWhenTheExtremeOnesAreAskedFor()
+{
+  const int cellCount = 100;
+  VecPt3d points;
+  VecInt cellstream;
+  for (int i = 0; i < cellCount; ++i)
+  {
+    const double x = 2.0 * i;
+    points.insert(points.end(),
+                  {{x, 0, 0}, {x + 1, 0, 0}, {x + 1, .5, 0}, {x + 1, 1, 0}, {x, 1, 0}});
+    const int pt = 5 * i;
+    cellstream.insert(cellstream.end(), {XMU_POLYGON, 5, pt, pt + 1, pt + 2, pt + 3, pt + 4});
+  }
+  g_cellsCut = 0;
+  const XmCellIndex2d index(XmUGrid::New(points, cellstream));
+  VecInt cells;
+  index.CellsAtPoint({.5, .5, 0}, cells);
+  TS_ASSERT_EQUALS(VecInt({0}), cells);
+  TS_ASSERT_EQUALS(int64_t(0), g_cellsCut);
+
+  const VecInt extremes = index.ExtremeCells();
+  TS_ASSERT(g_cellsCut >= cellCount);
+  g_cellsCut = 0;
+  TS_ASSERT_EQUALS(extremes, index.ExtremeCells());
+  TS_ASSERT_EQUALS(int64_t(0), g_cellsCut);
+} // XmCellIndex2dUnitTests::testCellsAreCutOnlyWhenTheExtremeOnesAreAskedFor
 //------------------------------------------------------------------------------
 /// \brief A coordinate at infinity does not ask for more bins than there is memory for.
 //------------------------------------------------------------------------------
@@ -1536,6 +1588,8 @@ void XmCellIndex2dUnitTests::testEndlessLineOfCellsTakesOneBin()
   VecInt cells;
   index.CellsAtPoint({1.5, 0, 0}, cells);
   TS_ASSERT_EQUALS(VecInt({0, 1}), cells);
+  // A cell of three points is a triangle however flat it is. These reach farthest west and east.
+  TS_ASSERT_EQUALS(VecInt({0, 1}), index.ExtremeCells());
 } // XmCellIndex2dUnitTests::testEndlessLineOfCellsTakesOneBin
 //------------------------------------------------------------------------------
 /// \brief Cells that all cover the same ground are all found, with no bins past counting.

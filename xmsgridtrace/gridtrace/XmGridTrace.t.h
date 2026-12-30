@@ -45,10 +45,14 @@ public:
   void testRedundantContinueDoesNotStallTrace();
   void testSeedReleasedAfterWindowWaitsThenTraces();
   void testDataLocationChangeIsNotShared();
+  void testActivityLocationChangeIsNotShared();
   void testLeavingStepUsesOnlyNearbyCells();
   void testLeavingStepCountsPointsOutsideTheCells();
   void testLaterLeavingStepsRepeatNoComplaints();
+  void testLeavingStepUsesTheTrianglesOfTheLookup();
   void testNearbyCellsCutAStepWhereTheWholeGridDoes();
+  void testFieldIsWhatTheWholeGridsExtractorGives();
+  void testTimeStepOfTheWrongSizeIsRefused();
   void testSampleVectorsReportsTheFieldWithoutTracing();
   void testSampleVectorsBlendsBetweenTimeSteps();
   void testSampleVectorsNeedsTwoTimeSteps();

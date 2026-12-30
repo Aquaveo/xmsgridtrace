@@ -152,10 +152,17 @@ class GridTrace(object):
 
         Args:
             scalars (iterable): The velocity vectors
-            scalar_loc (str): Where the vectors are assigned. One of 'points', 'cells', or 'unknown'
-            cell_activity (iterable): Whether each cell or point is active
-            activity_loc (str): Where the activities are assigned. One of 'points', 'cells', or 'unknown'
+            scalar_loc (str): Where the vectors are assigned. One of 'points', 'cells', or 'unknown', which is
+                taken as 'cells'
+            cell_activity (iterable): Whether each cell or point is active. Empty means they all are
+            activity_loc (str): Where the activities are assigned. One of 'points', 'cells', or 'unknown'. If
+                'unknown', cell_activity is ignored and everything is active
             time (float): The time of the scalars
+
+        Raises:
+            ValueError: If either location is not one of those, or if scalars, or cell_activity that is not
+                empty or ignored, is not one per point or cell of the grid, whichever it is said to be on. The
+                time steps are left as they were
         """
         self._instance.add_grid_scalars_at_time(scalars, scalar_loc, cell_activity, activity_loc, time)
 

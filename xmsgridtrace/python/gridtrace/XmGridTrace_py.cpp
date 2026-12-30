@@ -274,13 +274,20 @@ void initXmGridTrace(py::module &m) {
       Args:
           scalars (iterable): The velocity vectors.
 
-          scalar_loc (string): Whether the vectors are assigned to cells or points.
+          scalar_loc (string): Whether the vectors are assigned to cells or points. 'unknown' is
+              taken as 'cells'.
 
-          cell_activity (iterable): Whether each cell or point is active.
+          cell_activity (iterable): Whether each cell or point is active. Empty means all are.
 
-          activity_loc (string): Whether the activities are assigned to cells or points.
+          activity_loc (string): Whether the activities are assigned to cells or points. If
+              'unknown', cell_activity is ignored and everything is active.
 
           time (float): The time of the scalars.
+
+      Raises:
+          ValueError: If either location is not 'points', 'cells' or 'unknown', or if scalars, or
+              cell_activity that is not empty or ignored, is not one per point or cell of the
+              grid, whichever it is said to be on. The time steps are left as they were.
   )pydoc";
   gridtrace.def("add_grid_scalars_at_time", [](xms::XmGridTrace &self, 
           py::iterable vel_scalars,
@@ -568,7 +575,7 @@ void initXmGridTrace(py::module &m) {
       Returns the field at each of a set of points that has one, without tracing them.
 
       The interpolation a trace step already performs -- one point-location search per
-      point against the cached triangulation, then the two loaded time steps blended at
+      point among the grid's triangles, then the two loaded time steps blended at
       the given time -- for callers that want the field itself rather than a path through
       it.
 
