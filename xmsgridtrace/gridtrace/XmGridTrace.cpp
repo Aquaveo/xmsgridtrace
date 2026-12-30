@@ -15,8 +15,12 @@
 // 3. Standard library headers
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
+#include <memory>
 #include <sstream>
+#include <unordered_map>
+#include <utility>
 
 // 4. External library headers
 
@@ -28,10 +32,12 @@
 #include <xmsextractor/extractor/XmUGrid2dDataExtractor.h>
 #include <xmsextractor/extractor/XmUGrid2dPolylineDataExtractor.h>
 #include <xmsextractor/ugrid/XmUGridTriangles2d.h>
+#include <xmsextractor/ugrid/XmUGridTriangulatorBase.h>
 #include <xmsgrid/geometry/geoms.h>
 #include <xmsgrid/ugrid/XmUGrid.h>
 
 // 6. Non-shared code headers
+#include <xmsgridtrace/gridtrace/detail/XmCellIndex2d.h>
 
 //----- Forward declarations ---------------------------------------------------
 
@@ -59,19 +65,30 @@ namespace
 size_t g_searchCalls = 0;
 /// \brief Adds a_n to the search count. Compiles away outside test builds.
 #define XMGT_COUNT_SEARCH(a_n) (g_searchCalls += (a_n))
-/// \brief Count of XmUGrid2dPolylineDataExtractor constructions since it was last zeroed.
-/// Test-build-only instrumentation for testBoundaryExtractorIsCached, and for
-/// testTraceBenchmark to confirm its boundary seeds leave the grid. Caching that extractor
-/// is a pure performance change with no effect on trace output, so a construction count is
-/// the only thing that can tell a cached run from an uncached one.
-size_t g_boundaryExtractorBuilds = 0;
-/// \brief Records one boundary-extractor construction. Compiles away outside test builds.
-#define XMGT_COUNT_BOUNDARY_EXTRACTOR_BUILD() (++g_boundaryExtractorBuilds)
+/// \brief Count of steps cut back to where they leave the field since it was last zeroed.
+/// Test-build-only instrumentation, for testTraceBenchmark to confirm its boundary seeds
+/// leave the grid.
+size_t g_leavingSteps = 0;
+/// \brief Count of cells those steps were cut against since it was last zeroed.
+/// Test-build-only instrumentation. Cutting a step against only the cells near it is a pure
+/// performance change with no effect on trace output, so a count of the cells is the only
+/// thing that can tell it from cutting the step against the whole grid.
+size_t g_leavingStepCells = 0;
+/// \brief Records one leaving step and its a_n cells. Compiles away outside test builds.
+#define XMGT_COUNT_LEAVING_STEP(a_n) (++g_leavingSteps, g_leavingStepCells += (a_n))
+/// \brief Count of indexes of a grid's cells built since it was last zeroed.
+/// Test-build-only instrumentation. Building one again for every leaving step would change no
+/// trace, only undo what the index is there to save.
+size_t g_cellIndexBuilds = 0;
+/// \brief Counts one index built. Compiles away outside test builds.
+#define XMGT_COUNT_CELL_INDEX_BUILD() (++g_cellIndexBuilds)
 #else
 /// \brief No-op outside test builds, so production traces pay nothing for instrumentation.
 #define XMGT_COUNT_SEARCH(a_n) ((void)0)
 /// \brief No-op outside test builds.
-#define XMGT_COUNT_BOUNDARY_EXTRACTOR_BUILD() ((void)0)
+#define XMGT_COUNT_LEAVING_STEP(a_n) ((void)0)
+/// \brief No-op outside test builds.
+#define XMGT_COUNT_CELL_INDEX_BUILD() ((void)0)
 #endif
 
 //----- Class / Function definitions -------------------------------------------
@@ -271,6 +288,140 @@ double iInterpolateZ(const VecPt3d& a_points, const VecInt& a_idxs, const VecDbl
 } // iInterpolateZ
 
 ////////////////////////////////////////////////////////////////////////////////
+/// \class CellCutter
+/// \brief Cuts a grid's 2D cells into triangles between their own points, each cell only once.
+///
+/// By the same function that XmUGrid2dDataExtractor cuts every cell of a grid with when its data
+/// is on points. That logs an error for a cell it cannot cut, or not all the way, as one with
+/// points in line along a side. A cell cut again for every step that leaves past it would log
+/// another each time.
+////////////////////////////////////////////////////////////////////////////////
+class CellCutter : public XmUGridTriangulatorBase
+{
+public:
+  //------------------------------------------------------------------------------
+  /// \brief Constructor
+  /// \param[in] a_ugrid The grid
+  //------------------------------------------------------------------------------
+  explicit CellCutter(std::shared_ptr<const XmUGrid> a_ugrid)
+  : m_ugrid(std::move(a_ugrid))
+  {
+  } // CellCutter
+  //------------------------------------------------------------------------------
+  /// \brief A cell's triangles, which it is cut into now if it has not been already.
+  /// \param[in] a_cellIdx The cell, which must be 2D
+  /// \return The points at their corners, three for each; none for a cell too flat to have any
+  //------------------------------------------------------------------------------
+  const VecInt& TrianglesOf(int a_cellIdx)
+  {
+    const auto found = m_triangles.find(a_cellIdx);
+    if (found != m_triangles.end())
+      return found->second;
+    m_corners.clear();
+    BuildEarcutTriangles(a_cellIdx, m_ugrid->GetCellPoints(a_cellIdx));
+    return m_triangles.emplace(a_cellIdx, m_corners).first->second;
+  } // TrianglesOf
+  //------------------------------------------------------------------------------
+  /// \brief Not called: no cell is cut around its centroid here.
+  /// \return No point
+  //------------------------------------------------------------------------------
+  int AddCentroidPoint(const int /*a_cellIdx*/, const Pt3d& /*a_pt*/) override { return -1; }
+  //------------------------------------------------------------------------------
+  /// \brief Keeps a triangle of the cell being cut.
+  /// \param[in] a_pt1 The first corner
+  /// \param[in] a_pt2 The second
+  /// \param[in] a_pt3 The third
+  //------------------------------------------------------------------------------
+  void AddTriangle(const int /*a_cellIdx*/,
+                   const int a_pt1,
+                   const int a_pt2,
+                   const int a_pt3) override
+  {
+    m_corners.insert(m_corners.end(), {a_pt1, a_pt2, a_pt3});
+  } // AddTriangle
+  //------------------------------------------------------------------------------
+  /// \brief The points that cells are cut into triangles between.
+  /// \return The grid's points
+  //------------------------------------------------------------------------------
+  const VecPt3d& GetPoints() const override { return m_ugrid->GetLocations(); }
+
+private:
+  std::shared_ptr<const XmUGrid> m_ugrid;      ///< The grid
+  std::unordered_map<int, VecInt> m_triangles; ///< The triangles of each cell cut so far
+  VecInt m_corners;                            ///< Those of the cell being cut
+}; // CellCutter
+
+//------------------------------------------------------------------------------
+/// \brief Makes a grid of triangles between some of a grid's points.
+/// \param[in] a_points The grid's points
+/// \param[in] a_corners The points at the triangles' corners, three for each
+/// \param[in] a_otherPoints Points the new grid has whether or not a triangle uses them
+/// \return A grid of those triangles, in the order given, and of only those points, in the order
+///         they are in a_points
+//------------------------------------------------------------------------------
+std::shared_ptr<XmUGrid> iGridOfTriangles(const VecPt3d& a_points,
+                                          const VecInt& a_corners,
+                                          const VecInt& a_otherPoints)
+{
+  VecInt usedPoints = a_corners;
+  usedPoints.insert(usedPoints.end(), a_otherPoints.begin(), a_otherPoints.end());
+  std::sort(usedPoints.begin(), usedPoints.end());
+  usedPoints.erase(std::unique(usedPoints.begin(), usedPoints.end()), usedPoints.end());
+
+  VecPt3d points;
+  points.reserve(usedPoints.size());
+  for (const int pointIdx : usedPoints)
+    points.push_back(a_points[pointIdx]);
+
+  VecInt cells;
+  for (size_t i = 0; i < a_corners.size(); ++i)
+  {
+    if (i % 3 == 0)
+      cells.insert(cells.end(), {XMU_TRIANGLE, 3});
+    const auto used = std::lower_bound(usedPoints.begin(), usedPoints.end(), a_corners[i]);
+    cells.push_back(static_cast<int>(used - usedPoints.begin()));
+  }
+  return XmUGrid::New(points, cells);
+} // iGridOfTriangles
+//------------------------------------------------------------------------------
+/// \brief Makes a grid of the part of another that decides where a step crosses its cells.
+///
+/// That is the triangles of every cell the step could touch, whatever its activity, and of the
+/// grid's extreme cells, and the grid's extreme points. XmUGrid2dPolylineDataExtractor sizes the
+/// tolerances it finds crossings by from the triangles: how far they reach, and the narrowest. It
+/// sizes the one that tells whether a place is in any of them from all of the points, even those
+/// that no cell uses. So with the extreme ones there it finds what it would in all of the grid.
+/// Without them a step that passes very near a cell's corner can be cut to one side of it, or one
+/// that crosses a very thin gap between cells can be cut there.
+/// \param[in] a_index The index of the grid's cells
+/// \param[in,out] a_cutter What cuts them into triangles
+/// \param[in] a_pt0 Where the step starts
+/// \param[in] a_pt1 Where it ends
+/// \return A grid of those triangles, in the order their cells are in the grid
+//------------------------------------------------------------------------------
+std::shared_ptr<XmUGrid> iGridAlongStep(const XmCellIndex2d& a_index,
+                                        CellCutter& a_cutter,
+                                        const Pt3d& a_pt0,
+                                        const Pt3d& a_pt1)
+{
+  VecInt along;
+  a_index.CellsAlongSegment(a_pt0, a_pt1, along);
+  const VecInt& extremes = a_index.ExtremeCells();
+  VecInt cells;
+  std::set_union(along.begin(), along.end(), extremes.begin(), extremes.end(),
+                 std::back_inserter(cells));
+  XMGT_COUNT_LEAVING_STEP(cells.size());
+
+  VecInt corners;
+  for (const int cellIdx : cells)
+  {
+    const VecInt& triangles = a_cutter.TrianglesOf(cellIdx);
+    corners.insert(corners.end(), triangles.begin(), triangles.end());
+  }
+  return iGridOfTriangles(a_cutter.GetPoints(), corners, a_index.ExtremePoints());
+} // iGridAlongStep
+
+////////////////////////////////////////////////////////////////////////////////
 /// One trace in progress, and everything about it that has to survive a time step change.
 ///
 /// A trace stops when it reaches the second of the two loaded time steps and continues once
@@ -382,7 +533,9 @@ public:
 private:
   void StepTrace(TraceState& a_state);
   XmGridTraceExitEnum CoastTrace(TraceState& a_state) const;
-  size_t FindWhereStepLeaves(const VecPt3d& a_points, bool& a_leavesGrid) const;
+  size_t FindWhereStepLeaves(const VecPt3d& a_points,
+                             XmUGridTriangles2d& a_triangles,
+                             bool& a_leavesGrid) const;
   void RecordExit(TraceState& a_state, XmGridTraceExitEnum a_reason);
   double StillSpeed() const;
   double FirstDeltaT(double a_vx, double a_vy, double a_stillSpeed) const;
@@ -440,15 +593,11 @@ private:
   /// threads, which it already was -- GmTriSearch caches barycentric state per query.
   mutable VecInt m_searchIdxs;
   mutable VecDbl m_searchWeights;
-  /// Extractor used to find where a trace leaves the grid, built lazily on the first
-  /// out-of-domain step and reused for every one after it. Its triangulation covers every
-  /// cell whatever its activity, which is also what tells leaving the grid from stepping into
-  /// an inactive cell. Its construction triangulates the whole grid and its first SetPolyline
-  /// indexes every triangle into a GmMultiPolyIntersector; neither depends on the polyline,
-  /// and both were previously rebuilt per exit event at a measured ~40 ms each. Null until a
-  /// trace actually exits, so a tracer whose traces all stay inside the grid never pays the
-  /// memory.
-  BSHP<XmUGrid2dPolylineDataExtractor> m_boundaryExtractor;
+  /// Finds the cells near a step that leaves the field, to cut it back where it does. Null
+  /// until a trace first takes such a step, so a tracer whose traces all stay inside the grid
+  /// never pays for it.
+  std::unique_ptr<const XmCellIndex2d> m_cellIndex;
+  CellCutter m_cellCutter; ///< The triangles of the cells that such steps have been cut against
   /// Traces started by StartTraces or StartTracesAtIndices and advanced by ContinueTraces.
   /// Empty unless a batch is in flight; one batch per tracer, because the time step window it
   /// runs against is itself instance state.
@@ -473,6 +622,7 @@ double iGetDirAsCosTheta(double a_vx0, double a_vy0, double a_vx1, double a_vy1)
 //------------------------------------------------------------------------------
 XmGridTraceImpl::XmGridTraceImpl(std::shared_ptr<XmUGrid> a_ugrid)
 : m_ugrid(a_ugrid)
+, m_cellCutter(a_ugrid)
 {
 }
 
@@ -999,22 +1149,27 @@ void XmGridTraceImpl::StepTrace(TraceState& a_state)
     // if pt1 outside of domain, compute new deltaT to get to boundary
     if (EQ_TOL(vtkVec.x, XM_NODATA, 1) || EQ_TOL(vtkVec.y, XM_NODATA, 1))
     {
-      VecPt3d points = {pt0, pt1};
-      if (!m_boundaryExtractor)
+      // The extractor indexes the whole of the grid it is given, so it gets one of only the
+      // cells that matter to this step, as triangles. Inactive cells are among them, which is
+      // what tells stepping into one from leaving the grid.
+      if (!m_cellIndex)
       {
-        // DataLocationEnum is irrelevant here: only the extract locations are consumed below,
-        // never the extracted values, so the dummy zero scalars the constructor installs do
-        // not matter and the instance stays valid for this tracer's lifetime.
-        m_boundaryExtractor =
-          XmUGrid2dPolylineDataExtractor::New(m_ugrid, DataLocationEnum::LOC_POINTS);
-        XMGT_COUNT_BOUNDARY_EXTRACTOR_BUILD();
+        XMGT_COUNT_CELL_INDEX_BUILD();
+        m_cellIndex = std::make_unique<const XmCellIndex2d>(m_ugrid);
       }
-      m_boundaryExtractor->SetPolyline(points);
-      points = m_boundaryExtractor->GetExtractLocations();
+      const std::shared_ptr<XmUGrid> nearby = iGridAlongStep(*m_cellIndex, m_cellCutter, pt0, pt1);
+      // DataLocationEnum is irrelevant here: only the extract locations are consumed below,
+      // never the extracted values, so the dummy zero scalars the constructor installs do
+      // not matter.
+      const BSHP<XmUGrid2dPolylineDataExtractor> crossings =
+        XmUGrid2dPolylineDataExtractor::New(nearby, DataLocationEnum::LOC_POINTS);
+      crossings->SetPolyline({pt0, pt1});
+      const VecPt3d points = crossings->GetExtractLocations();
       // The field has no value past the grid's boundary, and none in an inactive cell
       // either, but only an inactive cell ends the trace: past the boundary it coasts on.
       bool leavesGrid = false;
-      const size_t leaveAt = FindWhereStepLeaves(points, leavesGrid);
+      const size_t leaveAt = FindWhereStepLeaves(
+        points, *crossings->GetDataExtractor()->GetUGridTriangles(), leavesGrid);
       if (leavesGrid && iIsStill(vx0, vy0, stillSpeed))
       {
         // A particle held still by a calm field is not leaving: what is left of a still vector
@@ -1225,21 +1380,22 @@ XmGridTraceExitEnum XmGridTraceImpl::CoastTrace(TraceState& a_state) const
 ///
 /// Each piece of the step between two of a_points lies in a single triangle or wholly
 /// outside the grid, so the middle of a piece speaks for all of it. The first piece with no
-/// field is where the step leaves: across the grid's boundary when it lies outside the
-/// boundary extractor's triangulation -- which covers every cell, whatever its activity, and
-/// nothing else, so a hole in the grid is outside it just as the grid's surroundings are --
+/// field is where the step leaves: across the grid's boundary when it lies outside
+/// a_triangles -- which cover every cell the step could touch, whatever its activity, and
+/// nothing else, so a hole in the grid is outside them just as the grid's surroundings are --
 /// and into an inactive cell otherwise. The step's end alone cannot tell: a step can cross a
 /// dry cell on the boundary on its way out, or leave across a bay and end in a dry cell
 /// beyond it.
 /// \param[in] a_points The step's start, every triangle edge it crosses, and its end, in
-///            order, as the boundary extractor returns them
+///            order, as an XmUGrid2dPolylineDataExtractor returns them
+/// \param[in] a_triangles The triangles of the cells the step could touch
 /// \param[out] a_leavesGrid Whether the step leaves across the grid's boundary
 /// \return The index in a_points of where the step leaves; zero when it leaves at its start
 //------------------------------------------------------------------------------
-size_t XmGridTraceImpl::FindWhereStepLeaves(const VecPt3d& a_points, bool& a_leavesGrid) const
+size_t XmGridTraceImpl::FindWhereStepLeaves(const VecPt3d& a_points,
+                                            XmUGridTriangles2d& a_triangles,
+                                            bool& a_leavesGrid) const
 {
-  const BSHP<XmUGridTriangles2d> triangles =
-    m_boundaryExtractor->GetDataExtractor()->GetUGridTriangles();
   Pt3d vec;
   for (size_t i = 0; i + 1 < a_points.size(); ++i)
   {
@@ -1248,7 +1404,7 @@ size_t XmGridTraceImpl::FindWhereStepLeaves(const VecPt3d& a_points, bool& a_lea
     if (EQ_TOL(a.x, b.x, XM_ZERO_TOL) && EQ_TOL(a.y, b.y, XM_ZERO_TOL))
       continue; // the same crossing twice, as at a vertex; no piece between them
     const Pt3d middle((a.x + b.x) / 2, (a.y + b.y) / 2, 0);
-    a_leavesGrid = triangles->GetIntersectedCell(middle, m_searchIdxs, m_searchWeights) < 0;
+    a_leavesGrid = a_triangles.GetIntersectedCell(middle, m_searchIdxs, m_searchWeights) < 0;
     XMGT_COUNT_SEARCH(1);
     if (a_leavesGrid)
       return i;
@@ -1261,7 +1417,7 @@ size_t XmGridTraceImpl::FindWhereStepLeaves(const VecPt3d& a_points, bool& a_lea
   // Every piece has a field although the step's end does not, which leaves only its end to
   // go by: it ends on an edge the pieces' middles cannot see past.
   XM_LOG(xmlog::error, "Gridtracer failed to find where a step leaves the grid's field.");
-  a_leavesGrid = triangles->GetIntersectedCell(a_points.back(), m_searchIdxs, m_searchWeights) < 0;
+  a_leavesGrid = a_triangles.GetIntersectedCell(a_points.back(), m_searchIdxs, m_searchWeights) < 0;
   XMGT_COUNT_SEARCH(1);
   return a_points.size() > 1 ? a_points.size() - 2 : 0;
 } // XmGridTraceImpl::FindWhereStepLeaves
@@ -1669,6 +1825,7 @@ const char* XmGridTraceExitReasonToString(XmGridTraceExitEnum a_reason)
 #include <iostream>
 #include <algorithm>
 #include <map>
+#include <random>
 #include <tuple>
 
 #include <xmscore/testing/TestTools.h>
@@ -1882,7 +2039,7 @@ BenchmarkGrid iBuildBenchmarkGrid(int a_cellsPerSide, double a_length)
 /// A vortex is used rather than a uniform field for two reasons: the curvature makes the
 /// adaptive stepping subdivide the way it does on real flow, and the drift carries part
 /// of the seed population off the grid so the out-of-domain exit path -- which builds a
-/// fresh polyline extractor per event -- is measured rather than assumed away.
+/// polyline extractor per event -- is measured rather than assumed away.
 /// \param[in] a_points Grid point locations
 /// \param[in] a_omega Angular rate of the vortex; negative reverses the rotation
 /// \param[in] a_drift Uniform velocity added in +x
@@ -3326,43 +3483,260 @@ void XmGridTraceUnitTests::testDataLocationChangeIsNotShared()
   TS_ASSERT_DELTA(13.0, outTrace.back().x, 1e-6);
 } // XmGridTraceUnitTests::testDataLocationChangeIsNotShared
 //------------------------------------------------------------------------------
-/// \brief Verifies the boundary-exit extractor is built once per tracer, not once per exit.
+/// \brief Verifies a step that leaves the grid is cut against only the cells near it.
 ///
-/// The extractor's constructor triangulates the whole grid and its first SetPolyline indexes
-/// every triangle into a GmMultiPolyIntersector -- both grid-only work, and both measured at
-/// ~40 ms per exit event when rebuilt inside the stepping loop. Caching it changes no output,
-/// so the construction count is what has to be asserted; the trace comparison is here to
-/// catch the reuse silently changing an answer.
+/// The extractor that cuts it triangulates and indexes every cell it is given, which on a grid
+/// of 8 million cells took 11.6 s when that was all of them. Giving it fewer changes no
+/// output, so the count of them is what has to be asserted; the paths are here to show the
+/// steps did leave, and where.
 //------------------------------------------------------------------------------
-void XmGridTraceUnitTests::testBoundaryExtractorIsCached()
+void XmGridTraceUnitTests::testLeavingStepUsesOnlyNearbyCells()
 {
-  BSHP<XmGridTrace> tracer;
-  iCreateDefaultSingleCell(tracer);
+  const int cellsPerSide = 50;
+  BenchmarkGrid grid = iBuildBenchmarkGrid(cellsPerSide, cellsPerSide);
+  BSHP<XmGridTrace> tracer = XmGridTrace::New(grid.m_ugrid);
+  const VecPt3d northeast(grid.m_points.size(), Pt3d(1, 1, 0));
+  for (double time : {0.0, 100.0})
+  {
+    tracer->AddGridScalarsAtTime(northeast, DataLocationEnum::LOC_POINTS, DynBitset(),
+                                 DataLocationEnum::LOC_POINTS, time);
+  }
 
-  // The default single cell has a uniform (1, 1) field, so a trace from the middle leaves the
-  // grid on its first step.
-  const Pt3d startPoint = {.5, .5, 0};
-  const double startTime = .5;
+  // A short step off the northeast corner, from the middle of the last cell.
+  g_leavingSteps = g_leavingStepCells = g_cellIndexBuilds = 0;
+  VecPt3d trace;
+  VecDbl times;
+  tracer->SetInitialDeltaTime(1);
+  tracer->SetMaxTracingTime(1);
+  tracer->TracePoint({49.5, 49.5, 0}, 0, trace, times);
+  const VecPt3d shortStep = {{49.5, 49.5, 0}, {50, 50, 0}, {50.5, 50.5, 0}};
+  TS_ASSERT_DELTA_VECPT3D(shortStep, trace, 1e-9);
+  TS_ASSERT_EQUALS(size_t(1), g_leavingSteps);
+  // The cell it is in, and the grid's extreme cells.
+  const size_t extremeCells = 5;
+  TS_ASSERT(g_leavingStepCells >= 1);
+  TS_ASSERT(g_leavingStepCells <= 1 + extremeCells);
 
-  g_boundaryExtractorBuilds = 0;
+  // One the length of the grid. The box around it holds all 2500 cells; it touches those on
+  // the diagonal, and the two beside each corner between them.
+  g_leavingSteps = g_leavingStepCells = 0;
+  tracer->SetInitialDeltaTime(60);
+  tracer->SetMaxTracingTime(60);
+  tracer->TracePoint({.5, .5, 0}, 0, trace, times);
+  const VecPt3d longStep = {{.5, .5, 0}, {50, 50, 0}, {60.5, 60.5, 0}};
+  TS_ASSERT_DELTA_VECPT3D(longStep, trace, 1e-9);
+  TS_ASSERT_EQUALS(size_t(1), g_leavingSteps);
+  const size_t diagonalCells = cellsPerSide + 2 * (cellsPerSide - 1);
+  TS_ASSERT(g_leavingStepCells >= diagonalCells);
+  TS_ASSERT(g_leavingStepCells <= diagonalCells + extremeCells);
 
-  // Each trace leaves the unit square at (1, 1) and coasts on at (1, 1) to the end of the
-  // window at 10, as in testBasicTracePoint; ending there is what shows the exit happened.
-  const VecPt3d expectedTrace = {{.5, .5, 0}, {1, 1, 0}, {10, 10, 0}};
-  VecPt3d firstTrace;
-  VecDbl firstTimes;
-  tracer->TracePoint(startPoint, startTime, firstTrace, firstTimes);
-  TS_ASSERT_DELTA_VECPT3D(expectedTrace, firstTrace, 1e-9);
-  TS_ASSERT_EQUALS(size_t(1), g_boundaryExtractorBuilds);
+  // The second step used the index that the first one built.
+  TS_ASSERT_EQUALS(size_t(1), g_cellIndexBuilds);
+} // XmGridTraceUnitTests::testLeavingStepUsesOnlyNearbyCells
+//------------------------------------------------------------------------------
+/// \brief Verifies a point that no cell uses, far from them all, counts for a leaving step as it
+///        does in the whole grid.
+///
+/// Whether a place just outside of the cells passes for inside goes by a tolerance that
+/// GmTriSearch takes from every point it is given. Here that place is a notch in the grid's
+/// south side, which only the far point's tolerance is wide enough to carry a step across.
+//------------------------------------------------------------------------------
+void XmGridTraceUnitTests::testLeavingStepCountsPointsOutsideTheCells()
+{
+  const int side = 10;
+  const double notchDepth = 1e-6;
+  const VecPt3d farPoints = {{-1e4, 0, 0}, {1e4, 0, 0}, {0, -1e4, 0}, {0, 1e4, 0}};
+  for (size_t i = 0; i <= farPoints.size(); ++i)
+  {
+    BenchmarkGrid grid = iBuildBenchmarkGrid(side, side);
+    VecPt3d points = grid.m_points;
+    points[4].y = points[5].y = points[6].y = notchDepth;
+    const bool hasFarPoint = i < farPoints.size();
+    if (hasFarPoint)
+      points.push_back(farPoints[i]);
 
-  VecPt3d secondTrace;
-  VecDbl secondTimes;
-  tracer->TracePoint(startPoint, startTime, secondTrace, secondTimes);
-  TS_ASSERT_EQUALS(size_t(1), g_boundaryExtractorBuilds);
+    BSHP<XmGridTrace> tracer =
+      XmGridTrace::New(XmUGrid::New(points, grid.m_ugrid->GetCellstream()));
+    tracer->SetInitialDeltaTime(20);
+    tracer->SetMaxTracingTime(20);
+    const VecPt3d east(points.size(), Pt3d(1, 0, 0));
+    for (double time : {0.0, 100.0})
+    {
+      tracer->AddGridScalarsAtTime(east, DataLocationEnum::LOC_POINTS, DynBitset(),
+                                   DataLocationEnum::LOC_POINTS, time);
+    }
+    VecPt3d trace;
+    VecDbl times;
+    tracer->TracePoint({.5, notchDepth / 2, 0}, 0, trace, times);
+    const std::string which = "far point " + std::to_string(i);
+    TSM_ASSERT_EQUALS(which, size_t(3), trace.size());
+    if (trace.size() == 3)
+    {
+      // Halfway up the side of the notch, or all the way across.
+      TSM_ASSERT_DELTA(which, hasFarPoint ? side : 3.5, trace[1].x, 1e-6);
+    }
+  }
+} // XmGridTraceUnitTests::testLeavingStepCountsPointsOutsideTheCells
+//------------------------------------------------------------------------------
+/// \brief Verifies a step that leaves past cells that cannot be cut into triangles logs nothing
+///        when an earlier one has, and that what is logged of them goes by their own numbers.
+//------------------------------------------------------------------------------
+void XmGridTraceUnitTests::testLaterLeavingStepsRepeatNoComplaints()
+{
+  // Three cells in a row, of which a step east from the fourth is cut against only the first, the
+  // farthest west. The fourth has four points in line on its east side, and is cut until only
+  // those are left. The last is just those four, with no area.
+  const VecPt3d points = {{-3, 0, 0}, {-2, 0, 0}, {-1, 0, 0}, {0, 0, 0},  {3, 0, 0},  {3, 1, 0},
+                          {3, 2, 0},  {3, 3, 0},  {0, 3, 0},  {-1, 3, 0}, {-2, 3, 0}, {-3, 3, 0}};
+  const VecInt cells = {XMU_QUAD,    4, 0, 1, 10, 11,       //
+                        XMU_QUAD,    4, 1, 2, 9,  10,       //
+                        XMU_QUAD,    4, 2, 3, 8,  9,        //
+                        XMU_POLYGON, 6, 3, 4, 5,  6,  7, 8, //
+                        XMU_QUAD,    4, 4, 5, 6,  7};
+  BSHP<XmGridTrace> tracer = XmGridTrace::New(XmUGrid::New(points, cells));
+  tracer->SetInitialDeltaTime(5);
+  tracer->SetMaxTracingTime(5);
+  const VecPt3d east(points.size(), Pt3d(1, 0, 0));
+  for (double time : {0.0, 100.0})
+  {
+    tracer->AddGridScalarsAtTime(east, DataLocationEnum::LOC_POINTS, DynBitset(),
+                                 DataLocationEnum::LOC_POINTS, time);
+  }
 
-  TS_ASSERT_DELTA_VECPT3D(firstTrace, secondTrace, 1e-12);
-  TS_ASSERT_DELTA_VEC(firstTimes, secondTimes, 1e-12);
-} // XmGridTraceUnitTests::testBoundaryExtractorIsCached
+  g_leavingSteps = 0;
+  VecPt3d trace;
+  VecDbl times;
+  XmLog::Instance().GetAndClearStack();
+  tracer->TracePoint({1.5, 1.5, 0}, 0, trace, times);
+  TS_ASSERT_EQUALS(size_t(1), g_leavingSteps);
+  TS_ASSERT_DELTA_VECPT3D(VecPt3d({{1.5, 1.5, 0}, {3, 1.5, 0}, {6.5, 1.5, 0}}), trace, 1e-9);
+  const MessageStack first = XmLog::Instance().GetAndClearStack();
+  TS_ASSERT(!first.empty());
+  for (const auto& message : first)
+  {
+    TSM_ASSERT(message.second, message.second == "Unable to split cell number 4 into triangles." ||
+                                 message.second == "Unable to split cell number 5 into triangles.");
+  }
+
+  tracer->TracePoint({1.5, 1.25, 0}, 0, trace, times);
+  TS_ASSERT_EQUALS(size_t(2), g_leavingSteps);
+  TS_ASSERT_EQUALS("", XmLog::Instance().GetAndClearStackStr());
+} // XmGridTraceUnitTests::testLaterLeavingStepsRepeatNoComplaints
+//------------------------------------------------------------------------------
+/// \brief Verifies the cells near a step cut it where the whole grid would.
+///
+/// The whole grid's extractor is what every step used to be cut with, and stands here as the
+/// reference. The steps start inside cells, on their edges and at their corners, run along
+/// edges and from corner to corner, and are short and long, over a distorted grid of quads and
+/// triangles with holes in it, far from the origin as a projected one is.
+//------------------------------------------------------------------------------
+void XmGridTraceUnitTests::testNearbyCellsCutAStepWhereTheWholeGridDoes()
+{
+  const int side = 30;
+  std::mt19937 random(7);
+  std::uniform_real_distribution<double> unit(0, 1);
+  VecPt3d points;
+  VecInt cells;
+  for (int row = 0; row <= side; ++row)
+  {
+    for (int column = 0; column <= side; ++column)
+    {
+      points.push_back({500000 + column + .5 * (unit(random) - .5),
+                        4000000 + row + .5 * (unit(random) - .5), unit(random)});
+      const double kind = unit(random);
+      if (row == 0 || column == 0 || kind < .08)
+        continue; // no cell, or a hole
+      const int ne = row * (side + 1) + column;
+      const int nw = ne - 1, se = ne - side - 1, sw = se - 1;
+      if (kind < .6)
+        cells.insert(cells.end(), {XMU_QUAD, 4, sw, se, ne, nw});
+      else
+        cells.insert(cells.end(), {XMU_TRIANGLE, 3, sw, se, ne, XMU_TRIANGLE, 3, sw, ne, nw});
+    }
+  }
+  // The narrowest triangle, which sizes a tolerance, is one that a wide cell off to the side is
+  // cut into: a dart, whose inner corner leaves only one way to cut it.
+  const int dart = static_cast<int>(points.size());
+  for (const Pt3d& pt : {Pt3d(5.01, 0, 0), Pt3d(5, 10, 0), Pt3d(0, 0, 0), Pt3d(5.002, 3, 0),
+                         Pt3d(20, 20, 0), Pt3d(21, 20, 0), Pt3d(21, 21, 0), Pt3d(20, 21, 0)})
+    points.push_back(pt + Pt3d(500040, 4000010, 0));
+  cells.insert(cells.end(), {XMU_QUAD, 4, dart, dart + 1, dart + 2, dart + 3, //
+                             XMU_QUAD, 4, dart + 4, dart + 5, dart + 6, dart + 7});
+  std::shared_ptr<XmUGrid> ugrid = XmUGrid::New(points, cells);
+  BSHP<XmUGrid2dPolylineDataExtractor> whole =
+    XmUGrid2dPolylineDataExtractor::New(ugrid, DataLocationEnum::LOC_POINTS);
+  const XmCellIndex2d index(ugrid);
+  CellCutter cutter(ugrid);
+
+  // The crossings up to the first piece outside of the extractor's cells, less any repeats:
+  // what FindWhereStepLeaves goes by.
+  auto cut = [](XmUGrid2dPolylineDataExtractor& a_extractor, const VecPt3d& a_step) {
+    a_extractor.SetPolyline(a_step);
+    const VecPt3d found = a_extractor.GetExtractLocations();
+    VecPt3d crossings(1, found.front());
+    VecInt idxs;
+    VecDbl weights;
+    for (const Pt3d& pt : found)
+    {
+      const Pt3d& last = crossings.back();
+      if (EQ_TOL(pt.x, last.x, XM_ZERO_TOL) && EQ_TOL(pt.y, last.y, XM_ZERO_TOL))
+        continue;
+      const Pt3d middle((pt.x + last.x) / 2, (pt.y + last.y) / 2, 0);
+      if (a_extractor.GetDataExtractor()->GetUGridTriangles()->GetIntersectedCell(middle, idxs,
+                                                                                  weights) < 0)
+        break;
+      crossings.push_back(pt);
+    }
+    return crossings;
+  };
+
+  const int stepCount = 3000;
+  int leavingSteps = 0;
+  for (int i = 0; i < stepCount; ++i)
+  {
+    const VecInt corners =
+      ugrid->GetCellPoints(static_cast<int>(unit(random) * ugrid->GetCellCount()));
+    const Pt3d &corner0 = points[corners[0]], &corner1 = points[corners[1]],
+               &corner2 = points[corners[2]];
+    const double angle = 2 * XM_PI * unit(random);
+    const double length = i % 10 == 0 ? 30 * unit(random) : 2 * unit(random);
+    const Pt3d away(length * cos(angle), length * sin(angle), 0);
+    VecPt3d step;
+    switch (i % 6)
+    {
+    case 0: // from inside a cell
+      step = {(corner0 + corner1 + corner2) / 3.0, (corner0 + corner1 + corner2) / 3.0 + away};
+      break;
+    case 5: // past a corner, missing it by 1e-8 to 1e-3
+    {
+      const double miss = pow(10, -8 + 5 * unit(random));
+      const Pt3d aside(-miss * sin(angle), miss * cos(angle), 0);
+      step = {corner0 + aside - away / 2.0, corner0 + aside + away / 2.0};
+      break;
+    }
+    case 1: // from an edge
+      step = {(corner0 + corner1) / 2.0, (corner0 + corner1) / 2.0 + away};
+      break;
+    case 2: // from a corner
+      step = {corner0, corner0 + away};
+      break;
+    case 3: // along an edge
+      step = {corner0, corner0 + (corner1 - corner0) * (2 * unit(random) + .1)};
+      break;
+    default: // from corner to corner
+      step = {corner0, corner2};
+      break;
+    }
+
+    BSHP<XmUGrid2dPolylineDataExtractor> nearby = XmUGrid2dPolylineDataExtractor::New(
+      iGridAlongStep(index, cutter, step[0], step[1]), DataLocationEnum::LOC_POINTS);
+    const VecPt3d expected = cut(*whole, step);
+    TS_ASSERT_DELTA_VECPT3D(expected, cut(*nearby, step), 1e-9);
+    if (Mdist(expected.back().x, expected.back().y, step[1].x, step[1].y) > XM_ZERO_TOL)
+      ++leavingSteps;
+  }
+  TS_ASSERT(leavingSteps > stepCount / 10); // or there was nothing to compare
+} // XmGridTraceUnitTests::testNearbyCellsCutAStepWhereTheWholeGridDoes
 //------------------------------------------------------------------------------
 /// \brief Verifies SampleVectors reports the field at points it never traces.
 ///
@@ -4923,9 +5297,8 @@ void XmGridTraceUnitTests::testDistanceBudgetSpentBeforeTheBoundary()
 ///   interior  seeds far enough from the edge that no trace can reach it -- the pure
 ///             stepping cost, one point-location search per triangulation per step
 ///   boundary  seeds in a band along the edge, so traces run out of the domain and pay for
-///             the XmUGrid2dPolylineDataExtractor path -- a whole-grid triangulation plus a
-///             GmMultiPolyIntersector, once per tracer since that extractor is cached
-///             (it was once per exit event, inside the stepping loop)
+///             finding where: indexing the grid's cells, once per tracer, and then for each
+///             step that leaves an XmUGrid2dPolylineDataExtractor of the cells near it
 ///   mixed     seeds spread over the whole domain -- what the display actually does
 ///
 /// Reported alongside wall time is the point-location search count, so a later optimization
@@ -4955,7 +5328,8 @@ void XmGridTraceUnitTests::testTraceBenchmark()
   tracer->SetMaxTracingTime(timeStepInterval);
   tracer->SetMaxTracingDistance(maxTracingDistance);
   tracer->SetMinDeltaTime(.01);
-  tracer->SetMaxChangeDistance(2.0);
+  const double maxStep = 2.0;
+  tracer->SetMaxChangeDistance(maxStep);
   tracer->SetMaxChangeVelocity(-1);
   tracer->SetMaxChangeDirectionInRadians(0.2);
 
@@ -5017,14 +5391,18 @@ void XmGridTraceUnitTests::testTraceBenchmark()
   VecPt3d mixedSeeds = iBenchmarkSeeds(seedCount, 0.5, length - 0.5, 0.0, 0.0);
 
   BenchmarkStats interior, boundary, mixed;
-  g_boundaryExtractorBuilds = 0;
+  g_leavingSteps = g_leavingStepCells = 0;
   iRunTraceBenchmark(tracer, interiorSeeds, interior);
   iReportTraceBenchmark("interior", interior);
-  const size_t interiorExtractorBuilds = g_boundaryExtractorBuilds;
+  const size_t interiorLeavingSteps = g_leavingSteps;
   iRunTraceBenchmark(tracer, boundarySeeds, boundary);
   iReportTraceBenchmark("boundary", boundary);
   // Read before the mixed run, whose seeds reach the edge too.
-  const size_t boundaryExtractorBuilds = g_boundaryExtractorBuilds;
+  const size_t boundaryLeavingSteps = g_leavingSteps;
+  const size_t boundaryLeavingStepCells = g_leavingStepCells;
+  std::cout << "    leaving steps   " << boundaryLeavingSteps << " (" << std::setprecision(1)
+            << (double)boundaryLeavingStepCells / std::max<size_t>(boundaryLeavingSteps, 1)
+            << " cells/step)\n";
   iRunTraceBenchmark(tracer, mixedSeeds, mixed);
   iReportTraceBenchmark("mixed", mixed);
 
@@ -5039,10 +5417,14 @@ void XmGridTraceUnitTests::testTraceBenchmark()
   TS_ASSERT(interior.m_searchCalls > (size_t)seedCount);
   // The boundary set must actually leave the grid, otherwise this benchmark silently
   // stops measuring the exit path it exists to measure. A trace that leaves coasts on and
-  // ends like any other, so no exit reason shows it; the extractor that finds the crossing
-  // does, being built on the first exit and never before.
-  TS_ASSERT_EQUALS(size_t(0), interiorExtractorBuilds);
-  TS_ASSERT_EQUALS(size_t(1), boundaryExtractorBuilds);
+  // ends like any other, so no exit reason shows it; the count of steps that left does.
+  TS_ASSERT_EQUALS(size_t(0), interiorLeavingSteps);
+  TS_ASSERT(boundaryLeavingSteps > 0);
+  // Each is cut against the cells along it and the five extreme ones, however many the grid
+  // has. A step crosses at most two sides of a cell for every cell's length it goes, and starts
+  // in up to four.
+  const double cellsPerStep = 2 * maxStep / (length / cellsPerSide) + 4 + 5;
+  TS_ASSERT(boundaryLeavingStepCells <= boundaryLeavingSteps * cellsPerStep);
   // Re-latching activity onto an existing search must stay cheaper than rebuilding the
   // triangulation, or "share one triangulation and flip activity" is not even a candidate.
   TS_ASSERT(flipSeconds < triSeconds);
