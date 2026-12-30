@@ -42,8 +42,8 @@ pybind_headers = [
 [ci]
 python_versions = ["3.10", "3.13", "3.14"]
 # python_versions fans out Windows only; mac and linux default to the single
-# highest entry, so leaving these unset would move both platforms off 3.13
-# onto 3.14 rather than adding a leg. Named explicitly to keep 3.13 building.
-mac_python_versions = ["3.13", "3.14"]
+# highest entry. Linux is named explicitly to keep 3.13 building there; macOS
+# builds 3.14 only.
+mac_python_versions = ["3.14"]
 linux_python_versions = ["3.13", "3.14"]
 windows_wheel_repair = true
