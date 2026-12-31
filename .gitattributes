@@ -1,0 +1,10 @@
+# Set the default behavior, in case people don't have core.autocrlf set.
+* -text
+
+# Force LF for all text files
+* text eol=lf
+
+# The line above matches every file, so name the binary types here. Without
+# this, Git removes CR bytes from them and they no longer open.
+*.png binary
+*.zip binary
